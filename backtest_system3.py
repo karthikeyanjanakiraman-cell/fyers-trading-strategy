@@ -136,6 +136,31 @@ def _slice_bars_causal(bars_1m, target_sess: str, cutoff_min: int):
     ]
 
 
+def _get_causal_spot_px(tmeta: dict, target_sess: str, cutoff_min: int, fallback_px: float = 0.0) -> float:
+    """Strictly causal Cash Index Spot close at (target_sess, cutoff_min) — eliminates end-of-period spot leakage."""
+    spot_bars = (tmeta or {}).get("spot_1m") or []
+    if spot_bars:
+        s_slice = _slice_bars_causal(spot_bars, target_sess, cutoff_min)
+        if s_slice:
+            px = float(s_slice[-1].get("c") or 0.0)
+            if px > 0.0:
+                return px
+    return float(fallback_px or (tmeta or {}).get("spot_ref_px") or 0.0)
+
+
+def _resolve_scan_and_audit_times(raw_scan_time: str, mode: str):
+    """Resolve mode-aware causal scan_time and audit_start ('auto' -> 09:35 STOCK_FNO/CASH_EQUITY, 10:00 INDEX_OPTIONS)."""
+    if hasattr(s7, "resolve_mode_time"):
+        scan_str = s7.resolve_mode_time(raw_scan_time, mode, kind="start")
+        audit_str = s7.resolve_mode_time("auto", mode, kind="audit")
+    else:
+        is_idx = (str(mode or "").upper() == "INDEX_OPTIONS")
+        raw_s = str(raw_scan_time or "").strip()
+        scan_str = ("10:00" if is_idx else "09:35") if ((not raw_s) or raw_s.lower() == "auto") else raw_s
+        audit_str = "09:45" if is_idx else "09:35"
+    return scan_str, audit_str
+
+
 def _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, target_sess: str, cutoff_min: int):
     """Build strictly causal NIFTY 50 benchmark context up to (target_sess, cutoff_min)."""
     if not nifty_b1m:
@@ -613,6 +638,7 @@ def _build_trade_record(
     in_l2: bool,
     opt_sim_res=None,
     scan_min: int = -1,
+    u_scan_ltp: float = 0.0,
 ):
     """Combine causal scan-time selection metadata with EOD forward outcome into one normalized trade dict."""
     si = scan_row.get("strike_info") or {}
@@ -642,9 +668,11 @@ def _build_trade_record(
     risk_pct_u = max(float(eod_row.get("risk_pct") or 0.5), 0.10)
     fric_r = float(args.friction_pct or s7.DEFAULT_FRICTION_PCT) / risk_pct_u
     if scan_min > 0 and ent_m >= 0 and ent_m < scan_min:
-        # Causal fill happens at scan_time (not retroactive breakout price!) -> re-anchor underlying_r from scan_time LTP
+        # Causal fill happens at scan_time (not retroactive breakout price!) -> re-anchor underlying_r from scan_time underlying LTP
         causal_entry_time = s7._fmt_min(scan_min)
-        u_fill_px = float(scan_row.get("spot_ref_px") if scan_row.get("is_option_strike") else (scan_row.get("ltp") or 0.0))
+        u_fill_px = float(u_scan_ltp or 0.0)
+        if u_fill_px <= 0.0:
+            u_fill_px = float(scan_row.get("spot_ref_px") if scan_row.get("is_option_strike") else (scan_row.get("ltp") or 0.0))
         if u_fill_px <= 0.0:
             u_fill_px = float(eod_row.get("entry_px") or 0.0)
         u_exit_px = float(eod_row.get("exit_px") or eod_row.get("ltp") or u_fill_px)
@@ -752,7 +780,10 @@ def run_backtest(args):
     now_d = datetime.now(s7.IST).date()
     end_dt = _parse_date(args.end_date) if args.end_date else now_d
     start_dt = _parse_date(args.start_date) if args.start_date else (end_dt - timedelta(days=max(1, args.days)))
-    scan_min = _parse_hhmm_min(args.scan_time, 600)
+    eff_scan_str, eff_audit_str = _resolve_scan_and_audit_times(args.scan_time, args.mode)
+    args.scan_time = eff_scan_str
+    default_scan_m = 600 if args.mode == "INDEX_OPTIONS" else (9 * 60 + 35)
+    scan_min = _parse_hhmm_min(args.scan_time, default_scan_m)
     eod_min = _parse_hhmm_min(args.eod_time, 930)
     if eod_min < scan_min:
         eod_min = scan_min
@@ -773,7 +804,7 @@ def run_backtest(args):
     )
     profs = s7.CLASSIC_SL_PROFILES if args.strategy == "classic" else s7.SL_PROFILES
     ex_style = args.exit_style or profs[args.mode]["default_exit"]
-    audit_start_min = _parse_hhmm_min(s7.DEFAULT_AUDIT_START, s7.SESSION_OPEN_MIN + 30)
+    audit_start_min = _parse_hhmm_min(eff_audit_str, s7.SESSION_OPEN_MIN + (30 if args.mode == "INDEX_OPTIONS" else 20))
     expiry_choice = str(args.expiry or s7.DEFAULT_EXPIRY_CHOICE).strip()
     strike_steps = max(1, min(s7.DEFAULT_INDEX_STRIKE_WINDOW, int(args.strike_steps)))
 
@@ -924,7 +955,11 @@ def run_backtest(args):
                 expiry_choice=expiry_choice, max_gap_atr=eff_max_gap_atr,
             )
             if ev:
-                if tmeta.get("spot_ref_px"):
+                if args.mode == "INDEX_OPTIONS":
+                    c_spot = _get_causal_spot_px(tmeta, sess, scan_min, fallback_px=float(ev.get("ltp") or 0.0))
+                    if c_spot > 0.0:
+                        ev["spot_ref_px"] = c_spot
+                elif tmeta.get("spot_ref_px"):
                     ev["spot_ref_px"] = float(tmeta["spot_ref_px"])
                 day_all_scan.append(ev)
                 if ev.get("qualified"):
@@ -973,7 +1008,11 @@ def run_backtest(args):
                     expiry_choice=expiry_choice, max_gap_atr=eff_max_gap_atr,
                 )
                 out_q = ev_r or qrow
-                if tmeta.get("spot_ref_px"):
+                if args.mode == "INDEX_OPTIONS":
+                    c_spot = _get_causal_spot_px(tmeta, sess, scan_min, fallback_px=float(out_q.get("ltp") or 0.0))
+                    if c_spot > 0.0:
+                        out_q["spot_ref_px"] = c_spot
+                elif tmeta.get("spot_ref_px"):
                     out_q["spot_ref_px"] = float(tmeta["spot_ref_px"])
                 rescored.append(out_q)
             day_quals_scan = rescored
@@ -1049,7 +1088,7 @@ def run_backtest(args):
                                 spot_px=float(row.get("ltp") or 0.0), strike_px=float(si.get("strike") or 0.0),
                                 opt_type=otype, opt_ltp=real_ltp, daily_atr14=float(row.get("daily_atr14") or 0.0),
                                 bsm_abs_delta=float(si.get("est_delta") or 0.64), dte_days=int(si.get("dte") or 15),
-                                entry_px=float(row.get("entry_px") or 0.0), sl_px=float(row.get("spot_sl") or 0.0),
+                                entry_px=float(row.get("entry_px") or 0.0), sl_px=float(row.get("initial_sl") or row.get("spot_sl") or 0.0),
                                 t1_px=float(row.get("target_1") or 0.0), t2_px=float(row.get("target_2") or 0.0),
                             )
                             for k_ie in (
@@ -1081,7 +1120,7 @@ def run_backtest(args):
                                 t2_px=float(row.get("target_2") or 0.0), opt_ltp=real_ltp,
                                 dte_days=int(si.get("dte") or 15), iv_ann=(iv_s if iv_s is not None else rv_s),
                                 rv_ann=rv_s, high_extrinsic_burden=ie_r["high_extrinsic_burden"],
-                                min_rr_t1=getattr(s7, "DEFAULT_BUY_ONLY_MIN_RR_STOCK", 1.00),
+                                min_rr_t1=getattr(s7, "DEFAULT_BUY_ONLY_MIN_RR_STOCK", 0.85),
                             )
                             # Re-sync P5 S5.3 on hydrated option bars
                             _pa_r = si.get("pure_alpha") or {}
@@ -1186,6 +1225,7 @@ def run_backtest(args):
                     sess, pick, eod_ev, args=args, regime_bias=day_regimes[sess],
                     in_both=(uid in both_uids), in_l1=(uid in l1_uids), in_l2=(uid in l2_uids),
                     opt_sim_res=opt_sim_res, scan_min=scan_min,
+                    u_scan_ltp=float(pick.get("ltp") or 0.0),
                 )
                 if tr is None:
                     day_untrig += 1
@@ -1313,10 +1353,12 @@ def run_backtest(args):
                     lots=_extract_lots_from_qty_label(pick.get("qty_label") or ""),
                 )
                 uid = s7._row_uid(pick)
+                u_scan_ev = idx_eval_by_sym.get(usym) or {}
                 tr = _build_trade_record(
                     sess, pick, u_eod, args=args, regime_bias=day_regimes[sess],
                     in_both=(uid in both_uids), in_l1=(uid in l1_uids), in_l2=(uid in l2_uids),
                     opt_sim_res=opt_sim_res, scan_min=scan_min,
+                    u_scan_ltp=float(u_scan_ev.get("ltp") or 0.0),
                 )
                 if tr is None:
                     day_untrig += 1
@@ -1351,7 +1393,8 @@ def parse_args():
     p.add_argument("--start-date", "--from", dest="start_date", type=str, default=None, help="Start date YYYY-MM-DD")
     p.add_argument("--end-date", "--to", dest="end_date", type=str, default=None, help="End date YYYY-MM-DD (default: today IST)")
     p.add_argument("--days", type=int, default=10, help="Lookback calendar days when --start-date is omitted (default: 10)")
-    p.add_argument("--scan-time", type=str, default="10:00", help="Causal point-in-time decision snapshot HH:MM IST (default: 10:00)")
+    p.add_argument("--scan-time", type=str, default="auto",
+                   help="Causal point-in-time decision snapshot HH:MM IST, or 'auto' (default: 09:35 STOCK_FNO/CASH_EQUITY, 10:00 INDEX_OPTIONS)")
     p.add_argument("--eod-time", type=str, default="15:30", help="Forward EOD resolution cutoff HH:MM IST (default: 15:30)")
     p.add_argument("--list-filter", choices=["list1", "list2", "both", "combined"], default="list1",
                    help="Which Dual Top-5 list to trade: list1 (Cascade, default), list2 (Score), both (★ BOTH LISTS), or combined")
@@ -1378,7 +1421,7 @@ def parse_args():
                    help="Keep only #1 Buy-Only strike per index & direction (default: True)")
     p.add_argument("--all-strikes", dest="best_strike_only", action="store_false",
                    help="Evaluate all Top-N index option strikes separately")
-    p.add_argument("--track", type=str, default="", help="Optional comma-separated symbol filter (e.g. BANKNIFTY or NYKAA,BPCL)")
+    p.add_argument("--track", type=str, default="", help="Optional comma-separated symbol filter (e.g. SENSEX,BANKNIFTY or NYKAA,BPCL)")
     p.add_argument("--orb-min", type=int, default=s7.DEFAULT_ORB_MIN, choices=[5, 15], help="ORB minutes: 15 (default) or 5")
     p.add_argument("--exit-style", type=str, default="", choices=["", "options", "eod"], help="Exit style override")
     p.add_argument("--min-pillar-score", type=int, default=s7.DEFAULT_MIN_PILLAR_SCORE, choices=[3, 4, 5], help="Min score /5 per pillar (default: 4)")
