@@ -159,7 +159,19 @@ jobs:
             EXTRA_ARGS+=("--track" "$SECRET_TRACK")
           fi
 
-          # 3. Iterate sequentially and publish summary to GitHub Actions Step Summary
+          # 3. Auto-detect backtest runner filename (works with backtest_system7.py OR backtest_system3.py)
+          if [ -f "backtest_system7.py" ]; then
+            BT_SCRIPT="backtest_system7.py"
+          elif [ -f "backtest_system3.py" ]; then
+            BT_SCRIPT="backtest_system3.py"
+          else
+            echo "[ERROR] Neither backtest_system7.py nor backtest_system3.py found in repo root."
+            ls -la
+            exit 1
+          fi
+          echo "Using backtest runner: $BT_SCRIPT"
+
+          # 4. Iterate sequentially and publish summary to GitHub Actions Step Summary
           for MODE in "${MODES[@]}"; do
             echo "=============================================="
             echo "Starting System 7 v3 Backtest for Mode: $MODE"
@@ -168,7 +180,7 @@ jobs:
             CSV_FILE="backtest_system7_${MODE}.csv"
             LOG_FILE="backtest_system7_${MODE}.log"
 
-            python -u backtest_system3.py --mode "$MODE" --csv-out "$CSV_FILE" "${EXTRA_ARGS[@]}" | tee "$LOG_FILE"
+            python -u "$BT_SCRIPT" --mode "$MODE" --csv-out "$CSV_FILE" "${EXTRA_ARGS[@]}" | tee "$LOG_FILE"
 
             {
               echo "## System 7 v3 Backtest — \`$MODE\`"
