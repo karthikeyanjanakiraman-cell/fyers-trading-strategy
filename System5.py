@@ -1048,12 +1048,14 @@ def select_atm_option_strike(
     target_2_px: float = 0.0,
 ):
     """
-    P5 Institutional Option Strike Selector (Intrinsic-Efficient 0.58-0.72Δ Mild-ITM + DTE<=5 Roll + Debit Spread):
-      - P5.1: Prefers ITM-1 (~0.60-0.70Δ); when ITM-1 has low intrinsic floor (BSM Δ < 0.58) and ITM-2 stays
-              inside the liquid [0.58, 0.72]Δ sweet spot, steps to ITM-2 to boost Intrinsic % & cut Theta/Vega bleed.
+    P5 Institutional BUY-ONLY Option Strike Selector (Single-Leg Intraday Positive Payoff + Deep-ITM IV Shield):
+      - Strictly BUY-ONLY single-leg CE/PE (NEVER outputs Debit Spreads or Futures substitutes).
+      - P5.1: Starts at ITM-1 (~0.60-0.70Δ); steps to ITM-2 if ITM-1 has low intrinsic floor (BSM Δ < 0.58).
+      - Deep-ITM IV Shield: Whenever High IV, heavy Extrinsic burden, or Theta/IV drag hurts intraday net R:R
+        on ITM-1, automatically scans deeper single-leg BUY strikes (ITM-2 -> ITM-4, capped <= 0.85Δ) to find
+        the BUY-ONLY strike with strictly POSITIVE stress-tested intraday net profit & highest Net R:R.
       - P5.5: Auto-rolls stock options to Next-Month Expiry when DTE <= 5 days (if next_expiry exists).
-      - P5.3: Builds companion Vertical Debit Spread (Buy ITM / Sell OTM at T1) for elevated IV or heavy extrinsic burden.
-      - Computes exact Intrinsic vs Extrinsic Value breakdown & Extrinsic-to-ATR Burden (live LTP or BSM theory).
+      - Computes exact Intrinsic vs Extrinsic Value breakdown & Full-BSM Buy-Only Intraday Payoff.
     """
     if not isinstance(target, dict) or spot_px <= 0.0:
         return None
@@ -1102,62 +1104,130 @@ def select_atm_option_strike(
             pick_idx = atm_idx + 1
             itm_steps = 1
 
-    # Intrinsic-Efficiency Step-Up (strictly inside the liquid [0.58, 0.72] BSM Delta sweet spot):
-    # If ITM-1 has low intrinsic floor (BSM Δ < 0.58 on higher DTE / narrow strike step) and ITM-2 stays
-    # within 0.58..0.72Δ (liquid mild-ITM, never illiquid deep ITM), prefer ITM-2 for higher Intrinsic %.
+    base_itm_steps = itm_steps
     t_years = max(float(dte_active), 0.5) / 365.0
     atr_pct_est = (spot_atr14 / max(spot_px, EPS)) * 100.0 if spot_atr14 > 0.0 else 2.2
     rv_ann_est = underlying_annualized_rv(atr_pct_est)
+    iv_eval_ann = rv_ann_est * (1.28 if high_iv_mode else 1.0)
+
+    def _eval_buy_candidate(c_idx: int, c_steps: int, use_live_ltp: float = 0.0):
+        ck = strikes[c_idx]
+        cg = bsm_option_price_greeks(spot_px, ck, t_years, iv_eval_ann, opt_type, r=NSE_RISK_FREE_RATE)
+        c_delta = round(float(cg["abs_delta"]), 2) if spot_atr14 > 0.0 else (0.64 if c_steps >= 1 else 0.50)
+        c_ie = compute_intrinsic_extrinsic_metrics(
+            spot_px=spot_px,
+            strike_px=ck,
+            opt_type=opt_type,
+            opt_ltp=use_live_ltp,
+            daily_atr14=spot_atr14,
+            bsm_abs_delta=c_delta,
+            dte_days=dte_active,
+            iv_ann=iv_eval_ann,
+            entry_px=entry_px,
+            sl_px=sl_px,
+            t1_px=target_1_px,
+            t2_px=target_2_px,
+        )
+        c_po = compute_bsm_stressed_payoff_optimizer(
+            spot_px=spot_px,
+            strike_px=ck,
+            opt_type=opt_type,
+            entry_px=entry_px if entry_px > 0.0 else spot_px,
+            sl_px=sl_px,
+            t1_px=target_1_px,
+            t2_px=target_2_px,
+            opt_ltp=use_live_ltp,
+            dte_days=dte_active,
+            iv_ann=iv_eval_ann,
+            rv_ann=rv_ann_est,
+            high_extrinsic_burden=c_ie["high_extrinsic_burden"],
+        )
+        return ck, c_delta, c_ie, c_po
+
+    # Step 1: Intrinsic-Efficiency Step-Up (ITM-1 -> ITM-2 inside [0.58, 0.72]Δ sweet spot)
     if prefer_itm1 and itm_steps == 1 and spot_atr14 > 0.0:
-        g1 = bsm_option_price_greeks(spot_px, strikes[pick_idx], t_years, rv_ann_est, opt_type, r=NSE_RISK_FREE_RATE)
+        g1 = bsm_option_price_greeks(spot_px, strikes[pick_idx], t_years, iv_eval_ann, opt_type, r=NSE_RISK_FREE_RATE)
         idx2 = (pick_idx - 1) if side == "LONG" else (pick_idx + 1)
         if g1["abs_delta"] < 0.58 and 0 <= idx2 < len(strikes):
-            g2 = bsm_option_price_greeks(spot_px, strikes[idx2], t_years, rv_ann_est, opt_type, r=NSE_RISK_FREE_RATE)
+            g2 = bsm_option_price_greeks(spot_px, strikes[idx2], t_years, iv_eval_ann, opt_type, r=NSE_RISK_FREE_RATE)
             if g1["abs_delta"] < g2["abs_delta"] <= 0.72:
                 pick_idx = idx2
                 itm_steps = 2
 
-    k = strikes[pick_idx]
+    k, est_delta, ie, payoff_opt = _eval_buy_candidate(pick_idx, itm_steps, use_live_ltp=opt_ltp)
+    stepped_for_intraday_pos = False
+    step_note = ""
+
+    # Step 2: BUY-ONLY Deep-ITM Intraday IV Shield (replaces Debit Spreads!):
+    # When High IV, heavy Extrinsic burden, high Theta/IV drag (>=25%), or weak/negative intraday payoff
+    # hurts the baseline strike, scan deeper single-leg ITM BUY strikes (up to ITM-4, Delta <= 0.85)
+    # to lock in strictly POSITIVE stress-tested intraday return & higher Net R:R.
+    needs_iv_shield = bool(
+        prefer_itm1
+        and payoff_opt.get("ready")
+        and (
+            high_iv_mode
+            or ie["high_extrinsic_burden"]
+            or (not payoff_opt.get("intraday_positive_ok"))
+            or float(payoff_opt.get("theta_iv_drag_pct") or 0.0) >= 25.0
+            or float(payoff_opt.get("naked_rr_t1") or 0.0) < 1.00
+        )
+    )
+    if needs_iv_shield:
+        best_choice = (pick_idx, itm_steps, k, est_delta, ie, payoff_opt)
+
+        def _buy_score(cand):
+            _, c_st, _, c_del, c_ie, c_po = cand
+            pos_ok = 1 if c_po.get("intraday_positive_ok") else 0
+            rr1 = float(c_po.get("naked_rr_t1") or 0.0)
+            drag = float(c_po.get("theta_iv_drag_pct") or 100.0)
+            sl_ok = 1 if (c_ie.get("sl_stays_itm") is True) else 0
+            # Prioritize strictly positive intraday payoff -> highest Net R:R -> lower Theta/IV drag -> SL stays ITM
+            return (pos_ok, round(rr1, 2), -round(drag / 5.0, 1), sl_ok, -c_st)
+
+        base_sc = _buy_score(best_choice)
+        for step_d in range(max(itm_steps + 1, 2), 5):
+            cand_idx = (atm_idx - step_d) if side == "LONG" else (atm_idx + step_d)
+            if not (0 <= cand_idx < len(strikes)):
+                break
+            ck_d, cd_d, cie_d, cpo_d = _eval_buy_candidate(cand_idx, step_d, use_live_ltp=0.0)
+            if cd_d > 0.85:
+                break
+            cand_tuple = (cand_idx, step_d, ck_d, cd_d, cie_d, cpo_d)
+            cand_sc = _buy_score(cand_tuple)
+            # Require meaningful Net R:R improvement (>= +0.06R) or flipping from negative -> positive intraday
+            rr_gain = float(cpo_d.get("naked_rr_t1") or 0.0) - float(best_choice[5].get("naked_rr_t1") or 0.0)
+            drag_drop = float(best_choice[5].get("theta_iv_drag_pct") or 0.0) - float(cpo_d.get("theta_iv_drag_pct") or 0.0)
+            flips_pos = bool(cpo_d.get("intraday_positive_ok")) and (not bool(best_choice[5].get("intraday_positive_ok")))
+            if cand_sc > base_sc and (flips_pos or rr_gain >= 0.06 or (rr_gain >= 0.02 and drag_drop >= 6.0)):
+                best_choice = cand_tuple
+                base_sc = cand_sc
+
+        if best_choice[0] != pick_idx:
+            orig_lbl = f"ITM-{base_itm_steps}" if base_itm_steps >= 1 else "ATM"
+            pick_idx, itm_steps, k, est_delta, ie, payoff_opt = best_choice
+            stepped_for_intraday_pos = True
+            step_note = (
+                f"Buy-Only IV Shield: {orig_lbl}→ITM-{itm_steps} "
+                f"(T1 {float(payoff_opt.get('naked_roc_t1_pct') or 0.0):+.1f}% | "
+                f"{float(payoff_opt.get('naked_rr_t1') or 0.0):.2f}R · Drag {float(payoff_opt.get('theta_iv_drag_pct') or 0.0):.0f}%)"
+            )
+
     k_str = f"{int(k)}" if abs(k - round(k)) < 1e-6 else f"{k:.2f}"
     exp_lot_sz = int(((target.get("expiry_map") or {}).get(exp) or {}).get("lot_size") or 0)
     lot_sz = int(exp_lot_sz or target.get("lot_size") or 0)
-    g_pick = bsm_option_price_greeks(spot_px, k, t_years, rv_ann_est, opt_type, r=NSE_RISK_FREE_RATE)
-    est_delta = round(float(g_pick["abs_delta"]), 2) if spot_atr14 > 0.0 else (0.64 if itm_steps >= 1 else 0.50)
     mon_lbl = f"ITM-{itm_steps}" if itm_steps >= 1 else "ATM"
     opt_key = str(key_map.get(k) or "")
 
-    ie = compute_intrinsic_extrinsic_metrics(
-        spot_px=spot_px,
+    pure_alpha = compute_pure_option_alpha(
+        spot_now=spot_px,
         strike_px=k,
         opt_type=opt_type,
-        opt_ltp=opt_ltp,
-        daily_atr14=spot_atr14,
-        bsm_abs_delta=est_delta,
         dte_days=dte_active,
-        iv_ann=rv_ann_est,
-        entry_px=entry_px,
-        sl_px=sl_px,
-        t1_px=target_1_px,
-        t2_px=target_2_px,
+        opt_ltp_now=(0.0 if stepped_for_intraday_pos else opt_ltp),
+        iv_now=iv_eval_ann,
+        rv_ann=rv_ann_est,
     )
-
-    # Companion OTM short leg for P5.3 Vertical Debit Spread (placed near T1 or +2 strikes OTM)
-    if target_1_px > 0.0:
-        short_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - target_1_px))
-        if side == "LONG" and short_idx <= pick_idx:
-            short_idx = min(len(strikes) - 1, pick_idx + 2)
-        elif side == "SHORT" and short_idx >= pick_idx:
-            short_idx = max(0, pick_idx - 2)
-    else:
-        short_idx = min(len(strikes) - 1, pick_idx + 2) if side == "LONG" else max(0, pick_idx - 2)
-    short_k = strikes[short_idx]
-    short_k_str = f"{int(short_k)}" if abs(short_k - round(short_k)) < 1e-6 else f"{short_k:.2f}"
-    spread_contract = (
-        f"DEBIT SPREAD: Buy {k_str} / Sell {short_k_str} {opt_type} ({exp})"
-        if short_k != k
-        else ""
-    )
-    use_spread = bool((high_iv_mode or ie["high_extrinsic_burden"]) and spread_contract)
     return {
         "contract": f"{target['symbol']} {k_str} {opt_type} ({exp})",
         "strike": k,
@@ -1169,9 +1239,11 @@ def select_atm_option_strike(
         "moneyness": mon_lbl,
         "est_delta": est_delta,
         "opt_key": opt_key,
-        "short_leg_strike": short_k,
-        "debit_spread_contract": spread_contract,
-        "use_debit_spread": use_spread,
+        "short_leg_strike": 0.0,
+        "debit_spread_contract": "",
+        "use_debit_spread": False,
+        "stepped_for_intraday_pos": stepped_for_intraday_pos,
+        "step_note": step_note,
         "intrinsic_val": ie["intrinsic_val"],
         "extrinsic_val": ie["extrinsic_val"],
         "intrinsic_pct": ie["intrinsic_pct"],
@@ -1191,6 +1263,8 @@ def select_atm_option_strike(
         "intr_t2_cover_pct": ie["intr_t2_cover_pct"],
         "intr_t1_covers_px": ie["intr_t1_covers_px"],
         "intr_t2_covers_px": ie["intr_t2_covers_px"],
+        "payoff_opt": payoff_opt,
+        "pure_alpha": pure_alpha,
     }
 
 
@@ -1255,17 +1329,6 @@ def build_index_option_strike_targets(
                 moneyness = f"OTM-{dist}"
                 est_delta = otm_deltas.get(dist, 0.10)
 
-            # Companion 2-step OTM short leg for P5.3 Vega-Neutral Vertical Debit Spread on high-IV/gap days
-            short_idx = min(len(strikes) - 1, idx + 2) if opt_type == "CE" else max(0, idx - 2)
-            short_k = strikes[short_idx]
-            short_k_str = f"{int(short_k)}" if abs(short_k - round(short_k)) < 1e-6 else f"{short_k:.2f}"
-            spread_contract = (
-                f"DEBIT SPREAD: Buy {k_str} / Sell {short_k_str} {opt_type} ({exp_s})"
-                if short_k != k
-                else ""
-            )
-            use_spread_init = bool((float(underlying_atr_pct or 0.0) >= 1.8) and spread_contract)
-
             contract = f"{usym} {k_str} {opt_type} ({exp_s})"
             preset_si = {
                 "contract": contract,
@@ -1283,9 +1346,9 @@ def build_index_option_strike_targets(
                 "atm_strike": atm_strike,
                 "underlying_symbol": usym,
                 "underlying_spot": round(float(spot_px), 2),
-                "short_leg_strike": short_k,
-                "debit_spread_contract": spread_contract,
-                "use_debit_spread": use_spread_init,
+                "short_leg_strike": 0.0,
+                "debit_spread_contract": "",
+                "use_debit_spread": False,
             }
             out.append({
                 "symbol": f"{usym} {k_str} {opt_type}",
@@ -1358,7 +1421,7 @@ def fetch_live_option_quote(opt_key: str):
         "opt_oi": oi,
         "opt_vol": vol,
         "liquid_ok": liquid_ok,
-        "fallback_vehicle": "" if liquid_ok else "FUTURES / CASH ONLY",
+        "fallback_vehicle": "" if liquid_ok else "ILLIQUID — SKIP OPT",
     }
 
 
@@ -2477,12 +2540,18 @@ def evaluate_9pillar_scorecard(
                 min_fno_turn = 35.0 if mode == "STOCK_FNO" else 10.0
                 s5_2 = (turnover_cr >= min_fno_turn)
                 s5_2_det = f"Replay Proxy ₹{turnover_cr:.1f}Cr" if s5_2 else f"Low F&O Flow ₹{turnover_cr:.1f}Cr (<₹{min_fno_turn:.0f}Cr)"
-        # S5.3 IV-Crush / Vertical Debit Spread Readiness
+        # S5.3 BUY-ONLY Intraday Positive Payoff & IV-Crush Defense (strictly single-leg BUY CE/PE — no Debit Spreads!)
         if is_option_contract:
             elevated_iv = ((underlying_atr_pct >= 1.8) if underlying_atr_pct > 0.0 else False) or (gap_atr >= 0.55)
         else:
             elevated_iv = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
-        s5_3 = (not elevated_iv) or bool(strike_info.get("use_debit_spread"))
+        _po_s5 = strike_info.get("payoff_opt") if isinstance(strike_info.get("payoff_opt"), dict) else {}
+        _pa_s5 = strike_info.get("pure_alpha") if isinstance(strike_info.get("pure_alpha"), dict) else {}
+        _sev_trap_s5 = bool(_pa_s5.get("is_iv_crush_trap") and float(_pa_s5.get("opt_alpha_pct") or 0.0) <= -4.0)
+        if _po_s5.get("ready"):
+            s5_3 = bool(_po_s5.get("intraday_positive_ok")) and (not _sev_trap_s5)
+        else:
+            s5_3 = (not elevated_iv) and (not _sev_trap_s5)
         _cov_tag = ""
         if strike_info.get("intr_ladder_ready"):
             if strike_info.get("intr_t1_covers_px"):
@@ -2491,15 +2560,19 @@ def evaluate_9pillar_scorecard(
                 _cov_tag = " · T2≥BE ✓"
             elif float(strike_info.get("intr_t1_cover_pct") or 0.0) > 0.0:
                 _cov_tag = f" · T1 Intr {float(strike_info['intr_t1_cover_pct']):.0f}%"
-        s5_3_det = (
-            f"Debit Spread Guard{_cov_tag}"
-            if strike_info.get("use_debit_spread")
-            else (
-                f"Normal IV (ATR {(underlying_atr_pct if is_option_contract and underlying_atr_pct > 0 else daily_atr_pct):.1f}%{_cov_tag})"
-                if s5_3
-                else f"High IV — Use Spread{_cov_tag}"
-            )
-        )
+        if _po_s5.get("ready"):
+            _n_roc = float(_po_s5.get("naked_roc_t1_pct") or 0.0)
+            _n_rr = float(_po_s5.get("naked_rr_t1") or 0.0)
+            _n_drg = float(_po_s5.get("theta_iv_drag_pct") or 0.0)
+            _cov_tag += f" · T1 {_n_roc:+.1f}% ({_n_rr:.2f}R · Drag {_n_drg:.0f}%)"
+        if strike_info.get("stepped_for_intraday_pos") and s5_3:
+            s5_3_det = f"Deep-ITM IV Shield{_cov_tag}"
+        elif s5_3:
+            s5_3_det = f"Buy-Only +ve Intraday{_cov_tag}"
+        elif _sev_trap_s5:
+            s5_3_det = f"Skip · IV Crush Trap{_cov_tag}"
+        else:
+            s5_3_det = f"Skip · Neg/Low Intraday Opt{_cov_tag}"
         # S5.4 Dealer Gamma / Call-Put Wall Clearance >= 0.5x ATR (or OI unwinding)
         if isinstance(deriv_ctx, dict) and deriv_ctx.get("live"):
             if is_option_contract:
@@ -2558,7 +2631,7 @@ def evaluate_9pillar_scorecard(
     p5 = _build_pillar_result(5, "Option Execution & Greeks", "Options/Greeks", [
         {"id": "S5.1", "name": "0.60–0.70Δ Mild-ITM", "pass": bool(s5_1), "detail": s5_1_det},
         {"id": "S5.2", "name": "Spread ≤1.25% & Liquidity", "pass": bool(s5_2), "detail": s5_2_det},
-        {"id": "S5.3", "name": "IV-Crush / Debit Spread", "pass": bool(s5_3), "detail": s5_3_det},
+        {"id": "S5.3", "name": "Buy-Only Intraday +ve Payoff", "pass": bool(s5_3), "detail": s5_3_det},
         {"id": "S5.4", "name": "OI / Wall Clearance", "pass": bool(s5_4), "detail": s5_4_det},
         {"id": "S5.5", "name": "DTE > 5 / Next-Month Roll", "pass": bool(s5_5), "detail": s5_5_det},
     ], min_score=min_pillar_score)
@@ -3123,26 +3196,40 @@ def pillar_cascade_sort_key(
     p_good = int(row.get("pillars_good_10") or row.get("pillars_good_9") or 0)
     p_tot = int(row.get("pillar_total_50") or row.get("pillar_total_45") or 0)
 
+    si_k = row.get("strike_info") or {}
+    po_k = si_k.get("payoff_opt") if isinstance(si_k.get("payoff_opt"), dict) else {}
+    pa_k = si_k.get("pure_alpha") if isinstance(si_k.get("pure_alpha"), dict) else {}
+    # Strictly prioritize BUY-ONLY options with verified positive stress-tested intraday payoff
+    opt_pos_fail = 1 if (po_k.get("ready") and not bool(po_k.get("intraday_positive_ok"))) else 0
+
     if row.get("is_option_strike"):
-        si_k = row.get("strike_info") or {}
         b_del = abs(float(si_k.get("bsm_delta") or si_k.get("est_delta") or 0.50))
         intr_pct = float(si_k.get("intrinsic_pct") if si_k.get("intrinsic_pct") is not None else 0.0)
         intr_val = float(si_k.get("intrinsic_val") if si_k.get("intrinsic_val") is not None else 0.0)
         sl_itm_ok = (si_k.get("sl_stays_itm") is True)
-        # Intrinsic-Efficiency + ITM Stop-Loss Guard strictly inside the liquid [0.55, 0.75] BSM Delta sweet spot:
-        # Never drifts into illiquid deep-ITM (>0.75Δ) or pure-air OTM (<0.55Δ). Among tied liquid ITM strikes,
-        # prefers strikes whose structural SL stays ITM (Intr@SL > 0) and then higher Intrinsic %!
-        in_liquid_itm = (0.55 <= b_del <= 0.75) and (intr_val > 0.0 or intr_pct > 0.0)
+        is_iv_trap = bool(pa_k.get("is_iv_crush_trap"))
+        naked_rr = float(po_k.get("naked_rr_t1") or 0.0) if po_k.get("ready") else 0.0
+        # BUY-ONLY Institutional Option Optimizer inside the liquid [0.55, 0.80] BSM Delta sweet spot:
+        #   1) Strictly Positive Intraday Buy-Only Payoff (after Theta + IV Crush + Friction)
+        #   2) Liquid ITM [0.55..0.80]Δ guard (high intrinsic floor, never pure-air OTM <0.55Δ)
+        #   3) No IV-Crush Trap (Live Option Alpha vs Constant-T/IV V_pure)
+        #   4) ITM Stop-Loss Guard (Intr@SL > 0)
+        #   5) Highest Full-BSM Stress-Tested Buy-Only Net R:R
+        #   6) Higher Intrinsic % tie-break
+        in_liquid_itm = (0.55 <= b_del <= 0.80) and (intr_val > 0.0 or intr_pct > 0.0)
         return (
             tier_bkt,
             gate_fail,
+            opt_pos_fail,
             *cascade_vec,
             -p_good,
             -p_tot,
             0 if in_liquid_itm else 1,
+            0 if (in_liquid_itm and not is_iv_trap) else 1,
             0 if (in_liquid_itm and sl_itm_ok) else 1,
+            -round(naked_rr, 2) if in_liquid_itm else 0.0,
             -round(intr_pct, 1) if in_liquid_itm else 0.0,
-            round(abs(b_del - 0.65), 4),
+            round(abs(b_del - 0.68), 4),
             -float(row.get("turnover_cr") or 0.0),
             abs(int(row.get("strike_offset") or 0)),
             str(row.get("symbol") or ""),
@@ -3153,6 +3240,7 @@ def pillar_cascade_sort_key(
     return (
         tier_bkt,
         gate_fail,
+        opt_pos_fail,
         *cascade_vec,
         -p_good,
         -p_tot,
@@ -4214,7 +4302,7 @@ def evaluate_symbol_session(
     else:
         blended_open_r = round(realized_r, 2)
 
-    # P5 + P8.4: Exact ITM-1 (0.60-0.70Δ) Option Strike + DTE<=5 Roll + Debit Spread + Regime-Scaled 1R Sizing
+    # P5 + P8.4: Exact BUY-ONLY ITM Option Strike + Deep-ITM IV Shield + DTE<=5 Roll + Regime-Scaled 1R Sizing
     strike_info = None
     qty_label = ""
     risk_inr = 0
@@ -4225,10 +4313,8 @@ def evaluate_symbol_session(
     high_iv_mode = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
     if is_opt_strike:
         strike_info = dict(option_strike_meta.get("preset_strike_info") or {})
-        _u_atr_p = float(option_strike_meta.get("underlying_atr_pct") or 0.0)
-        _opt_high_iv = ((_u_atr_p >= 1.8) if _u_atr_p > 0.0 else False) or (gap_atr >= 0.55)
-        if _opt_high_iv and strike_info.get("debit_spread_contract"):
-            strike_info["use_debit_spread"] = True
+        strike_info["use_debit_spread"] = False
+        strike_info["debit_spread_contract"] = ""
         lot_sz = int(strike_info.get("lot_size") or option_strike_meta.get("lot_size") or 0)
         if lot_sz > 0:
             per_lot_risk = max(1.0, risk_dist * lot_sz)
@@ -4894,6 +4980,257 @@ def compute_intrinsic_extrinsic_metrics(
     }
 
 
+def compute_pure_option_alpha(
+    spot_now: float,
+    strike_px: float,
+    opt_type: str,
+    dte_days: int,
+    opt_ltp_now: float = 0.0,
+    spot_open: float = 0.0,
+    opt_open: float = 0.0,
+    iv_now=None,
+    rv_ann: float = 0.20,
+    opt_bars_day=None,
+    underlying_bars_day=None,
+    spot_shift: float = 0.0,
+):
+    """
+    Solution #1: Constant-DTE, Constant-IV 'Pure Option Value' Series & Live Option Alpha:
+      V_pure(t) = BSM(S_t, K, T_0, sigma_0)
+        - Holds DTE (T_0) and opening IV (sigma_0) constant across the session:
+          zero Theta distortion, zero IV crush noise, zero '0'-clamp cliff, exact Delta+Gamma convexity.
+        - Option Alpha = P_live(now) - V_pure(now):
+            * Positive (>= +1.5% or ΔIV >= +0.5pp): BUYER SWEEP (+IV) — real option demand lifting offers
+            * Negative (<= -3.0% or ΔIV <= -1.2pp): IV CRUSH / TRAP  — extrinsic bleeding despite Spot
+            * Neutral  (between -3.0% and +1.5%)  : FAIR / TRACKING  — clean Delta+Gamma pass-through
+    """
+    ot = str(opt_type or "CE").upper()
+    s_now = max(float(spot_now or 0.0), 0.0)
+    k_px = max(float(strike_px or 0.0), 0.0)
+    t0 = max(float(dte_days or 1), 0.5) / 365.0
+    fallback_iv = max(0.06, min(1.50, float(iv_now if iv_now is not None else (rv_ann or 0.20))))
+    if s_now <= 0.0 or k_px <= 0.0:
+        return {
+            "has_live_alpha": False, "v_pure_now": 0.0, "opt_alpha_rs": 0.0,
+            "opt_alpha_pct": 0.0, "iv_open_pct": round(fallback_iv * 100.0, 1),
+            "iv_now_pct": round(fallback_iv * 100.0, 1), "iv_shift_pp": 0.0,
+            "verdict": "BSM BASELINE", "is_iv_crush_trap": False, "is_buyer_sweep": False,
+        }
+
+    # Resolve causal opening anchor (S_0, P_0) from matched intraday bars when available
+    s0 = max(float(spot_open or 0.0), 0.0)
+    p0 = max(float(opt_open or 0.0), 0.0)
+    if opt_bars_day:
+        first_ob = next((b for b in opt_bars_day if float(b.get("o") or b.get("c") or 0.0) > 0.0), None)
+        if first_ob is not None:
+            if p0 <= 0.0:
+                p0 = float(first_ob.get("o") or first_ob.get("c") or 0.0)
+            if underlying_bars_day:
+                m0 = int(first_ob.get("min") or 0)
+                u_match = next((u for u in underlying_bars_day if int(u.get("min") or 0) >= m0 and float(u.get("o") or u.get("c") or 0.0) > 0.0), None)
+                if u_match is not None:
+                    s0 = max(0.0, float(u_match.get("o") or u_match.get("c") or 0.0) + float(spot_shift or 0.0))
+    if s0 <= 0.0:
+        s0 = s_now
+
+    p_now = float(opt_ltp_now or 0.0)
+    sig0 = None
+    if p0 > 0.0 and s0 > 0.0:
+        sig0 = bsm_implied_vol(p0, s0, k_px, t0, ot, r=NSE_RISK_FREE_RATE)
+    if sig0 is None:
+        sig0 = fallback_iv
+    sig_now = float(iv_now) if iv_now is not None else (
+        bsm_implied_vol(p_now, s_now, k_px, t0, ot, r=NSE_RISK_FREE_RATE) if p_now > 0.0 else None
+    )
+    if sig_now is None:
+        sig_now = sig0
+
+    v_pure_now = float(bsm_option_price_greeks(s_now, k_px, t0, sig0, ot, r=NSE_RISK_FREE_RATE)["price"])
+    v_pure_now = max(v_pure_now, 0.05)
+
+    has_live = bool(p_now > 0.0 and p0 > 0.0)
+    if has_live:
+        alpha_rs = round(p_now - v_pure_now, 2)
+        alpha_pct = round((alpha_rs / max(v_pure_now, EPS)) * 100.0, 2)
+        iv_shift = round((sig_now - sig0) * 100.0, 1)
+        is_trap = bool(alpha_pct <= -3.0 or iv_shift <= -1.2)
+        is_sweep = bool((not is_trap) and (alpha_pct >= 1.5 or iv_shift >= 0.5))
+        verdict = "IV CRUSH / TRAP" if is_trap else ("BUYER SWEEP (+IV)" if is_sweep else "FAIR / TRACKING")
+    else:
+        alpha_rs = 0.0
+        alpha_pct = 0.0
+        iv_shift = 0.0
+        is_trap = False
+        is_sweep = False
+        verdict = "BSM BASELINE"
+
+    return {
+        "has_live_alpha": has_live,
+        "v_pure_now": round(v_pure_now, 2),
+        "opt_alpha_rs": alpha_rs,
+        "opt_alpha_pct": alpha_pct,
+        "iv_open_pct": round(sig0 * 100.0, 1),
+        "iv_now_pct": round(sig_now * 100.0, 1),
+        "iv_shift_pp": iv_shift,
+        "verdict": verdict,
+        "is_iv_crush_trap": is_trap,
+        "is_buyer_sweep": is_sweep,
+    }
+
+
+def compute_bsm_stressed_payoff_optimizer(
+    spot_px: float,
+    strike_px: float,
+    opt_type: str,
+    entry_px: float,
+    sl_px: float,
+    t1_px: float,
+    t2_px: float = 0.0,
+    *,
+    short_leg_strike: float = 0.0,
+    opt_ltp: float = 0.0,
+    dte_days: int = 15,
+    iv_ann: float = 0.20,
+    rv_ann: float = 0.20,
+    spread_pct=None,
+    hold_hours_t1: float = 2.0,
+    hold_hours_sl: float = 0.75,
+    iv_crush_pp=None,
+    friction_pct: float = DEFAULT_FRICTION_PCT,
+    high_extrinsic_burden: bool = False,
+):
+    """
+    Solution #2 (BUY-ONLY Edition): Full BSM Stress-Tested Intraday Positive Option Payoff Validator:
+      - Strictly evaluates single-leg BUY CE/PE options (NEVER recommends Debit Spreads or Futures).
+      - Re-prices the option at Entry, SL, T1, and T2 via exact Black-Scholes-Merton (full Delta+Gamma+Theta+Vega),
+        incorporating intraday Theta burn (hold_hours_t1=2h, hold_hours_sl=0.75h), realistic post-ORB IV crush stress,
+        and round-trip bid-ask spread / NSE friction.
+      - Verifies whether buying this single-leg option yields strictly POSITIVE net intraday profit & R:R at T1
+        (`intraday_positive_ok`: Net T1 > 0, Net T1 ROC >= +1.5%, Net R:R >= 0.70, Theta/IV Drag < 48%).
+      - Outputs optimal_vehicle in {"BUY_OPT", "SKIP_OPT"} with exact T1/T2/SL net ₹ & % payoff and Drag %.
+    """
+    ot = str(opt_type or "CE").upper()
+    s_px = max(float(spot_px or 0.0), 0.0)
+    k_px = max(float(strike_px or 0.0), 0.0)
+    ent = max(float(entry_px or 0.0), 0.0)
+    sl = max(float(sl_px or 0.0), 0.0)
+    t1 = max(float(t1_px or 0.0), 0.0)
+    t2 = max(float(t2_px or t1), 0.0)
+    if s_px <= 0.0 or k_px <= 0.0 or ent <= 0.0 or sl <= 0.0 or t1 <= 0.0:
+        return {
+            "ready": False,
+            "optimal_vehicle": "BUY_OPT",
+            "intraday_positive_ok": False,
+            "verdict_label": "UNRATED",
+            "best_net_rr_t1": 0.0,
+            "best_opt_rr_t1": 0.0,
+        }
+
+    t_yr = max(float(dte_days or 1), 0.5) / 365.0
+    sig = max(0.06, min(1.50, float(iv_ann or 0.20)))
+    rv = max(0.06, min(1.50, float(rv_ann or sig)))
+
+    # NSE 6.25h trading day fraction
+    dt_sl_yr = (max(float(hold_hours_sl), 0.1) / 6.25) / 365.0
+    dt_t1_yr = (max(float(hold_hours_t1), 0.25) / 6.25) / 365.0
+    dt_t2_yr = (3.5 / 6.25) / 365.0
+
+    if iv_crush_pp is not None:
+        iv_drop = max(0.0, float(iv_crush_pp) / 100.0)
+    else:
+        # Mean-reversion IV stress when IV > RV, plus conservative 0.5pp intraday vol relaxation floor
+        iv_excess = max(0.0, sig - rv * 1.05)
+        iv_drop = min(0.04, max(0.005, 0.35 * iv_excess))
+
+    t_sl = max(t_yr - dt_sl_yr, 1e-4)
+    t_t1 = max(t_yr - dt_t1_yr, 1e-4)
+    t_t2 = max(t_yr - dt_t2_yr, 1e-4)
+    sig_sl = max(0.05, sig - 0.5 * iv_drop)
+    sig_t1 = max(0.05, sig - iv_drop)
+
+    def _bsm_px(sp: float, k: float, tt: float, vv: float) -> float:
+        return float(bsm_option_price_greeks(sp, k, tt, vv, ot, r=NSE_RISK_FREE_RATE)["price"])
+
+    model_spot = _bsm_px(s_px, k_px, t_yr, sig)
+    calib = (float(opt_ltp) - model_spot) if float(opt_ltp or 0.0) > 0.0 else 0.0
+
+    p_ent = max(0.05, _bsm_px(ent, k_px, t_yr, sig) + calib)
+    p_sl = max(0.05, _bsm_px(sl, k_px, t_sl, sig_sl) + calib)
+    if p_sl >= p_ent:
+        p_sl = max(0.05, p_ent * 0.95)
+    p_t1_nod = max(p_ent + 0.05, _bsm_px(t1, k_px, t_yr, sig) + calib)
+    p_t1 = max(0.05, _bsm_px(t1, k_px, t_t1, sig_t1) + calib)
+    p_t2 = max(0.05, _bsm_px(t2, k_px, t_t2, sig_t1) + calib)
+
+    # Round-trip bid-ask + NSE STT/brokerage friction (% of option premium)
+    if spread_pct is not None and float(spread_pct) > 0.0:
+        rt_cost_pct = max(0.25, float(spread_pct) + 0.15)
+    else:
+        rt_cost_pct = 0.45
+    rt_cost_naked = max(0.05, p_ent * (rt_cost_pct / 100.0))
+
+    gross_t1_gain = max(0.05, p_t1_nod - p_ent)
+    theta_iv_drag_rs = max(0.0, p_t1_nod - p_t1)
+    theta_iv_drag_pct = round(min(100.0, (theta_iv_drag_rs / gross_t1_gain) * 100.0), 1)
+
+    naked_risk_net = max(0.05, (p_ent - p_sl) + rt_cost_naked)
+    naked_t1_net = (p_t1 - p_ent) - rt_cost_naked
+    naked_t2_net = (p_t2 - p_ent) - rt_cost_naked
+    naked_rr_t1 = round(naked_t1_net / naked_risk_net, 2)
+    naked_rr_t2 = round(naked_t2_net / naked_risk_net, 2)
+    naked_roc_t1 = round((naked_t1_net / max(p_ent, EPS)) * 100.0, 1)
+    naked_roc_t2 = round((naked_t2_net / max(p_ent, EPS)) * 100.0, 1)
+    naked_sl_loss_pct = round((naked_risk_net / max(p_ent, EPS)) * 100.0, 1)
+
+    # Strict BUY-ONLY Intraday Positive Payoff Gate (must stay clearly positive after Theta + IV Crush + Friction)
+    intraday_positive_ok = bool(
+        (naked_t1_net > 0.0)
+        and (naked_roc_t1 >= 1.5)
+        and (naked_rr_t1 >= 0.70)
+        and (theta_iv_drag_pct < 48.0)
+    )
+    if intraday_positive_ok:
+        opt_veh = "BUY_OPT"
+        verdict_label = "INTRADAY +VE BUY"
+        veh_reason = f"Buy-Only Intraday +ve: T1 {naked_roc_t1:+.1f}% ({naked_rr_t1:.2f}R · Drag {theta_iv_drag_pct:.0f}%)"
+    else:
+        opt_veh = "SKIP_OPT"
+        verdict_label = "SKIP · NEG INTRADAY" if naked_t1_net <= 0.0 else "SKIP · LOW INTRADAY EDGE"
+        veh_reason = f"Skip Buy-Only: T1 {naked_roc_t1:+.1f}% ({naked_rr_t1:.2f}R · Drag {theta_iv_drag_pct:.0f}%)"
+
+    return {
+        "ready": True,
+        "p_entry_bsm": round(p_ent, 2),
+        "p_sl_bsm": round(p_sl, 2),
+        "p_t1_bsm": round(p_t1, 2),
+        "p_t2_bsm": round(p_t2, 2),
+        "iv_stress_pp": round(iv_drop * 100.0, 2),
+        "theta_iv_drag_pct": theta_iv_drag_pct,
+        "naked_t1_net_rs": round(naked_t1_net, 2),
+        "naked_t2_net_rs": round(naked_t2_net, 2),
+        "naked_risk_net_rs": round(naked_risk_net, 2),
+        "naked_rr_t1": naked_rr_t1,
+        "naked_rr_t2": naked_rr_t2,
+        "naked_roc_t1_pct": naked_roc_t1,
+        "naked_roc_t2_pct": naked_roc_t2,
+        "naked_sl_loss_pct": naked_sl_loss_pct,
+        "intraday_positive_ok": intraday_positive_ok,
+        "has_spread": False,
+        "spread_debit": 0.0,
+        "spread_rr_t1": 0.0,
+        "spread_rr_t2": 0.0,
+        "spread_roc_t1_pct": 0.0,
+        "spread_drag_pct": 0.0,
+        "drag_saved_pct": 0.0,
+        "fut_rr_t1": 0.0,
+        "optimal_vehicle": opt_veh,
+        "verdict_label": verdict_label,
+        "vehicle_reason": veh_reason,
+        "best_net_rr_t1": round(naked_rr_t1, 2),
+        "best_opt_rr_t1": round(naked_rr_t1, 2),
+    }
+
+
 def evaluate_index_option_strike(
     underlying_eval,
     option_strike_meta,
@@ -4977,13 +5314,19 @@ def evaluate_index_option_strike(
     bsm_theta = float(greeks["theta_day"])
     vrp_ratio = (iv_ann / max(rv_ann, EPS)) if iv_ann is not None else 1.0
 
-    # McMillan Underlying-Anchored Structural Levels (basis-adjusted to Spot scale for exact Intrinsic Ladder)
+    # McMillan Underlying-Anchored Structural Levels (basis-adjusted to Spot scale for exact Intrinsic Ladder & BSM Re-Pricing)
     u_entry = float(underlying_eval.get("entry_px") or underlying_eval.get("entry_trigger") or u_ltp)
     u_sl = float(underlying_eval.get("spot_sl") or underlying_eval.get("initial_sl") or u_ltp)
     u_t1 = float(underlying_eval.get("target_1") or u_entry)
     u_t2 = float(underlying_eval.get("target_2") or u_t1)
     u_chand = float(underlying_eval.get("chandelier_sl") or 0.0)
+    u_open_px = float(underlying_eval.get("open_px") or u_ltp)
     spot_shift = (u_spot_px - u_ltp) if (u_spot_px > 0.0 and u_ltp > 0.0) else 0.0
+    s_entry = max(0.0, u_entry + spot_shift)
+    s_sl = max(0.0, u_sl + spot_shift)
+    s_t1 = max(0.0, u_t1 + spot_shift)
+    s_t2 = max(0.0, u_t2 + spot_shift)
+    s_open = max(0.0, u_open_px + spot_shift)
 
     # Exact Intrinsic vs Extrinsic Value Decomposition, Extrinsic-to-ATR Burden & Structural Intrinsic Ladder
     ie = compute_intrinsic_extrinsic_metrics(
@@ -4995,13 +5338,45 @@ def evaluate_index_option_strike(
         bsm_abs_delta=bsm_abs_delta,
         dte_days=dte_val,
         iv_ann=iv_for_greeks,
-        entry_px=max(0.0, u_entry + spot_shift),
-        sl_px=max(0.0, u_sl + spot_shift),
-        t1_px=max(0.0, u_t1 + spot_shift),
-        t2_px=max(0.0, u_t2 + spot_shift),
+        entry_px=s_entry,
+        sl_px=s_sl,
+        t1_px=s_t1,
+        t2_px=s_t2,
     )
 
-    # Update strike_info with exact BSM Greeks, Intrinsic/Extrinsic Ladder & VRP/Extrinsic Debit Spread trigger
+    # Solution #1: Constant-DTE, Constant-IV 'Pure Option Value' Series & Live Option Alpha
+    pure_alpha = compute_pure_option_alpha(
+        spot_now=u_spot_px,
+        strike_px=k_val,
+        opt_type=otype,
+        dte_days=dte_val,
+        opt_ltp_now=opt_ltp,
+        spot_open=s_open,
+        iv_now=iv_ann,
+        rv_ann=rv_ann,
+        opt_bars_day=day_opt,
+    )
+
+    # Solution #2: Full BSM Stress-Tested Net Option R:R & Naked-vs-Spread-vs-Futures Vehicle Optimizer
+    live_sp_pct = float(opt_quote["opt_spread_pct"]) if (has_live_q and opt_quote.get("opt_spread_pct") is not None) else None
+    payoff_opt = compute_bsm_stressed_payoff_optimizer(
+        spot_px=u_spot_px,
+        strike_px=k_val,
+        opt_type=otype,
+        entry_px=s_entry,
+        sl_px=s_sl,
+        t1_px=s_t1,
+        t2_px=s_t2,
+        short_leg_strike=float(strike_info.get("short_leg_strike") or 0.0),
+        opt_ltp=opt_ltp,
+        dte_days=dte_val,
+        iv_ann=iv_for_greeks,
+        rv_ann=rv_ann,
+        spread_pct=live_sp_pct,
+        high_extrinsic_burden=ie["high_extrinsic_burden"],
+    )
+
+    # Update strike_info with exact BSM Greeks, Intrinsic/Extrinsic Ladder, Pure Alpha & Payoff Optimizer
     strike_info["est_delta"] = round(bsm_abs_delta, 2)
     strike_info["bsm_delta"] = round(bsm_delta, 3)
     strike_info["bsm_gamma"] = round(bsm_gamma, 6)
@@ -5029,9 +5404,15 @@ def evaluate_index_option_strike(
     strike_info["intr_t2_cover_pct"] = ie["intr_t2_cover_pct"]
     strike_info["intr_t1_covers_px"] = ie["intr_t1_covers_px"]
     strike_info["intr_t2_covers_px"] = ie["intr_t2_covers_px"]
-    elevated_iv = (iv_ann is not None and vrp_ratio > 1.25) or (u_atr_pct >= 1.8) or ie["high_extrinsic_burden"]
-    if elevated_iv and strike_info.get("debit_spread_contract"):
-        strike_info["use_debit_spread"] = True
+    strike_info["pure_alpha"] = pure_alpha
+    strike_info["payoff_opt"] = payoff_opt
+    strike_info["use_debit_spread"] = False
+    strike_info["debit_spread_contract"] = ""
+    elevated_iv = (
+        (iv_ann is not None and vrp_ratio > 1.25)
+        or (u_atr_pct >= 1.8)
+        or ie["high_extrinsic_burden"]
+    )
 
     def _project_opt_px(base_opt: float, d_spot: float) -> float:
         return round(max(0.05, base_opt + bsm_delta * d_spot + 0.5 * bsm_gamma * d_spot * d_spot), 2)
@@ -5039,7 +5420,7 @@ def evaluate_index_option_strike(
     u_state = str(underlying_eval.get("status") or "PENDING")
     u_entry_min = _parse_hhmm_min(str(underlying_eval.get("entry_time") or ""), -1) if underlying_eval.get("entry_time") else -1
     if u_state == "PENDING":
-        opt_entry_px = _project_opt_px(opt_ltp, u_entry - u_ltp)
+        opt_entry_px = float(payoff_opt["p_entry_bsm"]) if payoff_opt.get("ready") else _project_opt_px(opt_ltp, u_entry - u_ltp)
     else:
         # Anchor ACTIVE/IN_TREND option entry strictly to the causal option bar at entry_time
         opt_entry_px = 0.0
@@ -5051,13 +5432,20 @@ def evaluate_index_option_strike(
                 nearest_b = min(day_opt, key=lambda b: abs(int(b.get("min", 0)) - u_entry_min))
                 opt_entry_px = round(float(nearest_b["c"]), 2)
         if opt_entry_px <= 0.0:
-            opt_entry_px = _project_opt_px(opt_ltp, u_entry - u_ltp)
+            opt_entry_px = float(payoff_opt["p_entry_bsm"]) if payoff_opt.get("ready") else _project_opt_px(opt_ltp, u_entry - u_ltp)
 
-    opt_sl_px = _project_opt_px(opt_entry_px, u_sl - u_entry)
+    # Full-BSM Re-Priced Option SL / T1 / T2 (captures exact Gamma curvature + intraday Theta/IV stress!)
+    if payoff_opt.get("ready"):
+        ent_shift_bsm = opt_entry_px - float(payoff_opt["p_entry_bsm"])
+        opt_sl_px = round(max(0.05, float(payoff_opt["p_sl_bsm"]) + ent_shift_bsm), 2)
+        opt_t1_px = round(max(opt_entry_px + 0.05, float(payoff_opt["p_t1_bsm"]) + ent_shift_bsm), 2)
+        opt_t2_px = round(max(opt_t1_px + 0.05, float(payoff_opt["p_t2_bsm"]) + ent_shift_bsm), 2)
+    else:
+        opt_sl_px = _project_opt_px(opt_entry_px, u_sl - u_entry)
+        opt_t1_px = max(round(opt_entry_px + 0.05, 2), _project_opt_px(opt_entry_px, u_t1 - u_entry))
+        opt_t2_px = max(round(opt_t1_px + 0.05, 2), _project_opt_px(opt_entry_px, u_t2 - u_entry))
     if opt_sl_px >= opt_entry_px:
         opt_sl_px = round(max(0.05, opt_entry_px - max(0.05, abs(u_entry - u_sl) * max(bsm_abs_delta, 0.15))), 2)
-    opt_t1_px = max(round(opt_entry_px + 0.05, 2), _project_opt_px(opt_entry_px, u_t1 - u_entry))
-    opt_t2_px = max(round(opt_t1_px + 0.05, 2), _project_opt_px(opt_entry_px, u_t2 - u_entry))
     opt_chand_px = _project_opt_px(opt_entry_px, u_chand - u_entry) if u_chand > 0.0 else 0.0
     opt_risk_dist = max(round(opt_entry_px - opt_sl_px, 2), 0.05)
     opt_risk_pct = round((opt_risk_dist / max(opt_entry_px, EPS)) * 100.0, 2)
@@ -5118,15 +5506,16 @@ def evaluate_index_option_strike(
     p9 = _clone_pillar(9)
     p10 = _clone_pillar(10) if 10 in u_pmap else None
 
-    # PILLAR 5: Black-Scholes-Merton, Intrinsic Efficiency & Natenberg/Sinclair Option Execution [0..5]
+    # PILLAR 5: Black-Scholes-Merton, Intrinsic Efficiency & BUY-ONLY Intraday Positive Execution [0..5]
     mon_s = str(strike_info.get("moneyness") or "ATM")
     sl_itm_tag = (
         " · SL ITM ✓" if ie["sl_stays_itm"] is True
         else (" · SL→OTM ⚠" if ie["sl_stays_itm"] is False else "")
     )
     intr_tag = f" · {ie['intrinsic_pct']:.0f}% Intr (₹{ie['intrinsic_val']:.0f}){sl_itm_tag}"
-    s5_1 = (0.52 <= bsm_abs_delta <= 0.75)
-    if bsm_abs_delta > 0.75:
+    max_buy_delta = 0.82 if elevated_iv else 0.78
+    s5_1 = (0.52 <= bsm_abs_delta <= max_buy_delta)
+    if bsm_abs_delta > max_buy_delta:
         s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ · Deep ITM{intr_tag})"
     elif bsm_abs_delta < 0.52:
         s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ · High Theta{intr_tag})"
@@ -5145,18 +5534,32 @@ def evaluate_index_option_strike(
         s5_2 = (opt_turn_cr >= 10.0)
         s5_2_det = f"Opt Flow ₹{opt_turn_cr:.1f}Cr" if s5_2 else f"Thin Opt Flow ₹{opt_turn_cr:.1f}Cr (<₹10Cr)"
 
-    s5_3 = (not elevated_iv) or bool(strike_info.get("use_debit_spread"))
+    severe_iv_trap = bool(pure_alpha.get("is_iv_crush_trap") and float(pure_alpha.get("opt_alpha_pct") or 0.0) <= -4.0)
+    buy_pos_ok = bool(payoff_opt.get("intraday_positive_ok")) if payoff_opt.get("ready") else (not elevated_iv)
+    # BUY-ONLY S5.3 Gate: must have strictly positive stress-tested intraday payoff & no IV-crush trap;
+    # on High-IV days, only high-intrinsic ITM strikes (>=35% Intrinsic) that stay intraday-positive pass!
+    s5_3 = (not severe_iv_trap) and buy_pos_ok and ((not elevated_iv) or (ie["intrinsic_pct"] >= 35.0))
     extr_tag = f" · Extr {ie['extrinsic_atr_burden']:.2f}x ATR" if ie["extrinsic_atr_burden"] > 0.0 else ""
     cov_tag = (
         " · T1≥BE ✓" if ie["intr_t1_covers_px"]
         else (" · T2≥BE ✓" if ie["intr_t2_covers_px"]
               else (f" · T1 Intr {ie['intr_t1_cover_pct']:.0f}%" if ie["intr_ladder_ready"] and ie["intr_t1_cover_pct"] > 0.0 else ""))
     )
+    pay_tag = ""
+    if payoff_opt.get("ready"):
+        pay_tag = (
+            f" · T1 {payoff_opt['naked_roc_t1_pct']:+.1f}% "
+            f"({payoff_opt['naked_rr_t1']:.2f}R · Drag {payoff_opt['theta_iv_drag_pct']:.0f}%)"
+        )
     if iv_ann is not None:
-        iv_lbl = f"IV {iv_ann*100:.1f}% vs RV {rv_ann*100:.1f}% ({vrp_ratio:.2f}x){extr_tag}{cov_tag}"
-        s5_3_det = f"Spread Guard · {iv_lbl}" if strike_info.get("use_debit_spread") else (iv_lbl if s5_3 else f"IV/Extr Risk · {iv_lbl}")
+        iv_lbl = f"IV {iv_ann*100:.1f}% vs RV {rv_ann*100:.1f}% ({vrp_ratio:.2f}x){extr_tag}{cov_tag}{pay_tag}"
+        s5_3_det = f"Buy-Only +ve · {iv_lbl}" if s5_3 else f"Skip Buy-Only · {iv_lbl}"
     else:
-        s5_3_det = f"Debit Spread Guard{extr_tag}{cov_tag}" if strike_info.get("use_debit_spread") else f"Intrinsic {ie['intrinsic_pct']:.0f}% / RV {rv_ann*100:.1f}%{extr_tag}{cov_tag}"
+        s5_3_det = (
+            f"Buy-Only +ve ({ie['intrinsic_pct']:.0f}% Intr){extr_tag}{cov_tag}{pay_tag}"
+            if s5_3
+            else f"Skip Buy-Only ({ie['intrinsic_pct']:.0f}% Intr){extr_tag}{cov_tag}{pay_tag}"
+        )
 
     wall_side = "LONG" if otype == "CE" else "SHORT"
     if isinstance(deriv_ctx, dict) and deriv_ctx.get("live"):
@@ -5174,17 +5577,23 @@ def evaluate_index_option_strike(
         s5_4 = bool(u_s54.get("pass", True)) if isinstance(u_s54, dict) else True
         s5_4_det = str(u_s54.get("detail") or "Clear Path") if isinstance(u_s54, dict) else "Clear Path"
 
-    s5_5 = (dte_val >= 2) or bool(strike_info.get("rolled_next_month"))
-    s5_5_det = (
-        f"DTE {dte_val}d (Gamma/Theta Cliff — Use --expiry next)"
-        if not s5_5
-        else f"DTE {dte_val}d · Θ {bsm_theta:+.1f}/d"
+    s5_5 = ((dte_val >= 2) or bool(strike_info.get("rolled_next_month"))) and (not severe_iv_trap)
+    alpha_tag = (
+        f" · α {pure_alpha['opt_alpha_pct']:+.1f}% ({pure_alpha['verdict']})"
+        if pure_alpha.get("has_live_alpha")
+        else ""
     )
+    if severe_iv_trap:
+        s5_5_det = f"DTE {dte_val}d · IV Crush Trap{alpha_tag}"
+    elif not s5_5:
+        s5_5_det = f"DTE {dte_val}d (Gamma/Theta Cliff — Use --expiry next){alpha_tag}"
+    else:
+        s5_5_det = f"DTE {dte_val}d · Θ {bsm_theta:+.1f}/d{alpha_tag}"
 
     p5 = _build_pillar_result(5, "Option Execution & Greeks", "Options/Greeks", [
-        {"id": "S5.1", "name": "BSM 0.55–0.75Δ Mild-ITM", "pass": bool(s5_1), "detail": s5_1_det},
+        {"id": "S5.1", "name": "BSM 0.52–0.78Δ Buy-ITM", "pass": bool(s5_1), "detail": s5_1_det},
         {"id": "S5.2", "name": "Spread ≤1.25% & Liquidity", "pass": bool(s5_2), "detail": s5_2_det},
-        {"id": "S5.3", "name": "Natenberg/Sinclair IV vs RV", "pass": bool(s5_3), "detail": s5_3_det},
+        {"id": "S5.3", "name": "Buy-Only Intraday +ve Payoff", "pass": bool(s5_3), "detail": s5_3_det},
         {"id": "S5.4", "name": "Spot OI / Wall Clearance", "pass": bool(s5_4), "detail": s5_4_det},
         {"id": "S5.5", "name": "DTE ≥ 2d Theta/Gamma Guard", "pass": bool(s5_5), "detail": s5_5_det},
     ], min_score=min_pillar_score)
@@ -5288,6 +5697,8 @@ def evaluate_index_option_strike(
         "intr_t2_cover_pct": strike_info.get("intr_t2_cover_pct"),
         "intr_t1_covers_px": strike_info.get("intr_t1_covers_px"),
         "intr_t2_covers_px": strike_info.get("intr_t2_covers_px"),
+        "pure_alpha": pure_alpha,
+        "payoff_opt": payoff_opt,
     })
     return out_row
 
@@ -6056,6 +6467,26 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
                     f"       Intr Ladder: Ent ₹{_f(_ie_e)} · SL ₹{_f(_ie_sl)} ({_sl_g}) · "
                     f"T1 ₹{_f(_ie_t1)} ({_t1_c}) · T2 ₹{_f(_ie_t2)} ({_t2_c})"
                 )
+            _po_c = si_c.get("payoff_opt") if isinstance(si_c.get("payoff_opt"), dict) else {}
+            if _po_c.get("ready"):
+                _v_ok_c = bool(_po_c.get("intraday_positive_ok"))
+                _v_lbl_c = str(_po_c.get("verdict_label") or ("INTRADAY +VE BUY" if _v_ok_c else "SKIP · NEG/LOW INTRADAY"))
+                _v_mark_c = "★" if _v_ok_c else "✗"
+                print(
+                    f"       Buy-Only Intraday: T1 {_po_c.get('naked_t1_net_rs', 0):+.2f} "
+                    f"({_po_c.get('naked_roc_t1_pct', 0):+.1f}% | {_po_c.get('naked_rr_t1', 0):.2f}R) · "
+                    f"SL -₹{_po_c.get('naked_risk_net_rs', 0):.2f} (-{_po_c.get('naked_sl_loss_pct', 0):.1f}%) · "
+                    f"Drag {_po_c.get('theta_iv_drag_pct', 0):.0f}% -> {_v_mark_c} {_v_lbl_c}"
+                )
+            if si_c.get("stepped_for_intraday_pos") and si_c.get("step_note"):
+                print(f"       {si_c['step_note']}")
+            _pa_c = si_c.get("pure_alpha") if isinstance(si_c.get("pure_alpha"), dict) else {}
+            if _pa_c.get("has_live_alpha"):
+                print(
+                    f"       Pure V₀: ₹{_pa_c.get('v_pure_now', 0):,.2f} · "
+                    f"Live α {_pa_c.get('opt_alpha_rs', 0):+.2f} ({_pa_c.get('opt_alpha_pct', 0):+.1f}% · "
+                    f"ΔIV {_pa_c.get('iv_shift_pp', 0):+.1f}pp) -> {_pa_c.get('verdict', '')}"
+                )
             uoa = r.get("uoa_ctx")
             if isinstance(uoa, dict) and uoa.get("has_data"):
                 iv_s = f" · BSM ΔIV {uoa['iv_shift_pct']:+.1f}pp" if uoa.get("iv_shift_pct") is not None else ""
@@ -6325,9 +6756,11 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         meta_strike = (mon_tag + dte_tag + roll_tag).lstrip(" ·")
 
         spread_hint = ""
-        if si.get("use_debit_spread") and si.get("debit_spread_contract"):
-            sp_pref = "High-Extr/IV " if si.get("high_extrinsic_burden") else "High-IV "
-            spread_hint = f"<div style='font-size:9.8px;color:#c084fc;margin-top:2px;line-height:1.25;word-wrap:break-word;'>{sp_pref}{html_lib.escape(si['debit_spread_contract'])}</div>"
+        if si.get("stepped_for_intraday_pos") and si.get("step_note"):
+            spread_hint = (
+                f"<div style='font-size:9.5px;color:#38bdf8;margin-top:2px;line-height:1.25;word-wrap:break-word;'>"
+                f"{html_lib.escape(str(si['step_note']))}</div>"
+            )
 
         intr_line = ""
         if si.get("intrinsic_val") is not None and float(si.get("opt_px_used") or 0.0) > 0.0:
@@ -6369,6 +6802,36 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
                 f"Intr Ladder: Ent ₹{_fm(_le)} · "
                 f"<span style='color:{_sl_col};font-weight:700;'>SL ₹{_fm(_ls)} ({_sl_lbl})</span> · "
                 f"T1 ₹{_fm(_l1)} ({_t1_tag}) · T2 ₹{_fm(_l2)} ({_t2_tag})</div>"
+            )
+
+        payoff_line = ""
+        _po_h = si.get("payoff_opt") if isinstance(si.get("payoff_opt"), dict) else {}
+        if _po_h.get("ready"):
+            _v_ok_h = bool(_po_h.get("intraday_positive_ok"))
+            _v_lbl_h = str(_po_h.get("verdict_label") or ("INTRADAY +VE BUY" if _v_ok_h else "SKIP · NEG/LOW INTRADAY"))
+            _veh_col = "#34d399" if _v_ok_h else "#f87171"
+            _v_ico = "★" if _v_ok_h else "✗"
+            _dg_v = float(_po_h.get("theta_iv_drag_pct") or 0.0)
+            _roc1 = float(_po_h.get("naked_roc_t1_pct") or 0.0)
+            _rr1 = float(_po_h.get("naked_rr_t1") or 0.0)
+            _slp = float(_po_h.get("naked_sl_loss_pct") or 0.0)
+            payoff_line = (
+                f"<div style='font-size:9.2px;color:#cbd5e1;margin-top:2px;line-height:1.25;'>"
+                f"Buy-Only Intraday: T1 <b>{_roc1:+.1f}% ({_rr1:.2f}R)</b> · SL -{_slp:.1f}% · "
+                f"Drag {_dg_v:.0f}% · <b style='color:{_veh_col};'>{_v_ico} {html_lib.escape(_v_lbl_h)}</b></div>"
+            )
+
+        alpha_line = ""
+        _pa_h = si.get("pure_alpha") if isinstance(si.get("pure_alpha"), dict) else {}
+        if _pa_h.get("has_live_alpha"):
+            _a_col = "#34d399" if _pa_h.get("is_buyer_sweep") else ("#f87171" if _pa_h.get("is_iv_crush_trap") else "#94a3b8")
+            _vp = float(_pa_h.get("v_pure_now") or 0.0)
+            _vp_s = f"{_vp:,.1f}" if _vp >= 100.0 else f"{_vp:.2f}"
+            alpha_line = (
+                f"<div style='font-size:9.2px;color:{_a_col};margin-top:2px;line-height:1.25;'>"
+                f"Pure V₀ ₹{_vp_s} · Live α <b>{float(_pa_h.get('opt_alpha_pct') or 0.0):+.1f}%</b> "
+                f"(ΔIV {float(_pa_h.get('iv_shift_pp') or 0.0):+.1f}pp) · "
+                f"<b>{html_lib.escape(str(_pa_h.get('verdict') or ''))}</b></div>"
             )
 
         oq = r.get("opt_quote")
@@ -6478,7 +6941,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"<div style='font-size:8.8px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;'>{strike_box_lbl}</div>"
             f"<div class='s7-strong' style='font-size:11.5px;font-weight:700;color:#f8fafc;margin-top:2px;line-height:1.25;'>{html_lib.escape(stk_name)}</div>"
             f"<div style='font-size:9.8px;color:#cbd5e1;font-weight:600;margin-top:1px;line-height:1.25;'>{html_lib.escape(meta_strike)}</div>"
-            f"{intr_line}{intr_ladder_line}{oq_line}{uoa_line}{spread_hint}"
+            f"{intr_line}{intr_ladder_line}{payoff_line}{alpha_line}{oq_line}{uoa_line}{spread_hint}"
             f"<div style='font-size:9.8px;color:#cbd5e1;margin-top:2px;line-height:1.25;'>{html_lib.escape(r['qty_label'])}</div>"
             f"</td>"
             f"<td width='50%' valign='top' bgcolor='{cell_bg}' class='s7-cell' "
@@ -6992,6 +7455,16 @@ def send_rvol_email(selected, total_scanned: int, mode: str, snap_label: str, or
                     f" / T1 {float(si_p.get('intr_at_t1') or 0.0):.1f} ({_t1_c})"
                     f" / T2 {float(si_p.get('intr_at_t2') or 0.0):.1f} ({_t2_c})"
                 )
+            _po_p = si_p.get("payoff_opt") if isinstance(si_p.get("payoff_opt"), dict) else {}
+            if _po_p.get("ready"):
+                _v_lbl_p = str(_po_p.get("verdict_label") or ("INTRADAY +VE BUY" if _po_p.get("intraday_positive_ok") else "SKIP"))
+                ie_txt += (
+                    f" | Buy-Only T1 {_po_p.get('naked_roc_t1_pct', 0):+.1f}% "
+                    f"({_po_p.get('naked_rr_t1', 0):.2f}R · Drag {_po_p.get('theta_iv_drag_pct', 0):.0f}% · {_v_lbl_p})"
+                )
+            _pa_p = si_p.get("pure_alpha") if isinstance(si_p.get("pure_alpha"), dict) else {}
+            if _pa_p.get("has_live_alpha"):
+                ie_txt += f" | PureV0 Rs.{_pa_p.get('v_pure_now', 0):.1f} · Alpha {_pa_p.get('opt_alpha_pct', 0):+.1f}% ({_pa_p.get('verdict', '')})"
             lines.append(
                 f"  #{idx_i} {b_flag}{r['symbol']} ({r['rvol']:.1f}x) {r['action_label']} | "
                 f"Pillars {r.get('pillars_good_10', 0)}/10 · Score {r.get('pillar_total_50', 0)}/50 | "
@@ -7560,8 +8033,75 @@ def run_live_scan(args):
                         si["intr_t2_cover_pct"] = _ie_real["intr_t2_cover_pct"]
                         si["intr_t1_covers_px"] = _ie_real["intr_t1_covers_px"]
                         si["intr_t2_covers_px"] = _ie_real["intr_t2_covers_px"]
-                        if _ie_real["high_extrinsic_burden"] and si.get("debit_spread_contract"):
-                            si["use_debit_spread"] = True
+                        _day_ub = [b for b in (b1m or []) if b.get("sess") == use_sess and float(b.get("c") or 0.0) > 0.0]
+                        _rv_s = underlying_annualized_rv(float(row.get("daily_atr_pct") or 2.0))
+                        _t_s = max(float(si.get("dte") or 15), 0.5) / 365.0
+                        _iv_s = bsm_implied_vol(
+                            _real_opt_ltp, float(row.get("ltp") or 0.0), float(si.get("strike") or 0.0),
+                            _t_s, str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE")),
+                            r=NSE_RISK_FREE_RATE,
+                        )
+                        si["pure_alpha"] = compute_pure_option_alpha(
+                            spot_now=float(row.get("ltp") or 0.0),
+                            strike_px=float(si.get("strike") or 0.0),
+                            opt_type=str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE")),
+                            dte_days=int(si.get("dte") or 15),
+                            opt_ltp_now=_real_opt_ltp,
+                            spot_open=float(row.get("open_px") or 0.0),
+                            iv_now=_iv_s,
+                            rv_ann=_rv_s,
+                            opt_bars_day=_day_ob,
+                            underlying_bars_day=_day_ub,
+                        )
+                        si["payoff_opt"] = compute_bsm_stressed_payoff_optimizer(
+                            spot_px=float(row.get("ltp") or 0.0),
+                            strike_px=float(si.get("strike") or 0.0),
+                            opt_type=str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE")),
+                            entry_px=float(row.get("entry_px") or 0.0),
+                            sl_px=float(row.get("spot_sl") or 0.0),
+                            t1_px=float(row.get("target_1") or 0.0),
+                            t2_px=float(row.get("target_2") or 0.0),
+                            opt_ltp=_real_opt_ltp,
+                            dte_days=int(si.get("dte") or 15),
+                            iv_ann=(_iv_s if _iv_s is not None else _rv_s),
+                            rv_ann=_rv_s,
+                            high_extrinsic_burden=_ie_real["high_extrinsic_burden"],
+                        )
+                        si["use_debit_spread"] = False
+                        si["debit_spread_contract"] = ""
+                        # Re-sync P5 S5.3 on hydrated live option bars so negative-intraday / IV-crush traps are demoted
+                        _pa_r = si.get("pure_alpha") or {}
+                        _po_r = si.get("payoff_opt") or {}
+                        _trap_r = bool(_pa_r.get("is_iv_crush_trap") and float(_pa_r.get("opt_alpha_pct") or 0.0) <= -4.0)
+                        _s53_new = bool(_po_r.get("intraday_positive_ok")) and (not _trap_r) if _po_r.get("ready") else (not _trap_r)
+                        _sc_r = row.get("scorecard_10p") or row.get("scorecard_9p")
+                        if isinstance(_sc_r, dict):
+                            for _p in (_sc_r.get("pillars") or []):
+                                if int(_p.get("id") or 0) == 5:
+                                    for _sol in (_p.get("solutions") or []):
+                                        if _sol.get("id") == "S5.3":
+                                            _sol["pass"] = _s53_new
+                                            _sol["detail"] = (
+                                                f"Buy-Only +ve Intraday · T1 {float(_po_r.get('naked_roc_t1_pct') or 0.0):+.1f}% "
+                                                f"({float(_po_r.get('naked_rr_t1') or 0.0):.2f}R · Drag {float(_po_r.get('theta_iv_drag_pct') or 0.0):.0f}%)"
+                                                if _s53_new
+                                                else f"Skip · {'IV Crush Trap' if _trap_r else 'Neg/Low Intraday Opt'} "
+                                                     f"(T1 {float(_po_r.get('naked_roc_t1_pct') or 0.0):+.1f}% · {float(_po_r.get('naked_rr_t1') or 0.0):.2f}R)"
+                                            )
+                                    _p["score"] = sum(1 for _s in (_p.get("solutions") or []) if _s.get("pass"))
+                                    _p["good"] = (_p["score"] >= min_p_score)
+                                    break
+                            _pls = _sc_r.get("pillars") or []
+                            _sc_r["pillars_good"] = sum(1 for _p in _pls if _p.get("good"))
+                            _sc_r["total_score"] = sum(int(_p.get("score") or 0) for _p in _pls)
+                            _sc_r["min_pillar_score"] = min((int(_p.get("score") or 0) for _p in _pls), default=0)
+                            _sc_r["all_good"] = (_sc_r["pillars_good"] == len(_pls))
+                            row["pillars_good_10"] = _sc_r["pillars_good"]
+                            row["pillars_good_9"] = _sc_r["pillars_good"]
+                            row["pillar_total_50"] = _sc_r["total_score"]
+                            row["pillar_total_45"] = _sc_r["total_score"]
+                            row["all_10_pillars_good"] = _sc_r["all_good"]
+                            row["all_9_pillars_good"] = _sc_r["all_good"]
 
             selected, uoa_meta = apply_uoa_entry_filter(selected, enforce_filter=True)
             if uoa_meta.get("all_missing_bypass"):
