@@ -62,7 +62,9 @@ except ImportError:
 IST = timezone(timedelta(hours=5, minutes=30))
 SESSION_OPEN_MIN = 9 * 60 + 15           # 09:15 IST
 IB_END_MIN = 10 * 60 + 15                # 10:15 IST — True 1-Hr Initial Balance
-AUDIT_START_MIN = 9 * 60 + 35            # 10:00 IST — Default live start / audit time
+AUDIT_START_MIN_STOCK = 9 * 60 + 35      # 09:35 IST — STOCK_FNO / CASH_EQUITY default start
+AUDIT_START_MIN_INDEX = 10 * 60 + 0      # 10:00 IST — INDEX_OPTIONS default start
+AUDIT_START_MIN = AUDIT_START_MIN_INDEX  # 10:00 IST — Legacy alias (preserved for backward compatibility)
 MIDDAY_CHOP_START_MIN = 11 * 60 + 15     # 11:15 IST — Intraday U-curve midday chop start
 MIDDAY_CHOP_END_MIN = 13 * 60 + 30       # 13:30 IST — Intraday U-curve midday chop end
 SESSION_CLOSE_MIN = 15 * 60 + 30         # 15:30 IST
@@ -86,6 +88,7 @@ ENV_TELEGRAM_CHAT_ID = "TELEGRAM_CHAT_ID"
 
 API_HOST = "https://api.upstox.com"
 MASTER_NSE_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+MASTER_BSE_URL = "https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz"
 DEFAULT_SMTP_SERVER = "smtp.gmail.com"
 DEFAULT_SMTP_PORT = 587
 SMTP_SSL_PORT = 465
@@ -97,8 +100,12 @@ VALID_RVOL_MODES = ("both", "open", "session")
 
 DEFAULT_STRATEGY = "hybrid"
 DEFAULT_RVOL_MODE = "both"
-DEFAULT_START_TIME = "10:00"
-DEFAULT_AUDIT_START = "09:35"     # Live health / 9-pillar evaluation start (decoupled from 10:15 IB)
+DEFAULT_START_TIME_STOCK = "09:35" # Empirically validated STOCK_FNO / CASH_EQUITY start (catches 15m ORB before chasing)
+DEFAULT_START_TIME_INDEX = "10:00" # Empirically validated INDEX_OPTIONS start (post opening-IV crush & Trap Reversal maturity)
+DEFAULT_START_TIME = DEFAULT_START_TIME_INDEX
+DEFAULT_AUDIT_START_STOCK = "09:35"
+DEFAULT_AUDIT_START_INDEX = "09:45"
+DEFAULT_AUDIT_START = DEFAULT_AUDIT_START_INDEX  # Legacy alias for INDEX_OPTIONS / external scripts
 DEFAULT_AUDIT_FAIL_LIMIT = 2      # Pillar-failure threshold for legacy stall flag
 DEFAULT_MIN_PILLAR_SCORE = 4      # Minimum score per pillar (out of 5) to be "GOOD" on that pillar
 DEFAULT_MIN_TOTAL_45 = 36         # Minimum 9-pillar total (out of 45) for Elite All-9 designation
@@ -122,7 +129,7 @@ DEFAULT_FRICTION_PCT = 0.12       # P9.3: Realistic NSE round-trip spot-equivale
 DEFAULT_ORB_MIN = 15              # 15m ORB eliminates NSE 09:15-09:20 pre-open clearing whipsaw (5 also supported)
 DEFAULT_MIN_RVOL = 2.0            # >= 2.0x 14-day average volume (classic/cash/System-5 parity floor)
 DEFAULT_SIP_MIN_RVOL = 1.5        # Empirically validated >= 1.5x RVOL floor for STOCK_FNO + UOA & INDEX_OPTIONS (<1.5x bled in both modes)
-DEFAULT_BUY_ONLY_MIN_RR_STOCK = 1.00  # Empirically validated Buy-Only BSM Net R:R floor for STOCK_FNO (>=1.00R)
+DEFAULT_BUY_ONLY_MIN_RR_STOCK = 0.85  # Empirically calibrated Buy-Only BSM Net R:R floor for STOCK_FNO under strict initial_sl anchoring (>=0.85R)
 DEFAULT_BUY_ONLY_MIN_RR_INDEX = 0.85  # Empirically validated Buy-Only BSM Net R:R floor for INDEX_OPTIONS (>=0.85R)
 DEFAULT_UOA_PRE_POOL = 40         # Broad playable candidate pool sent to Stage-2 ±2K UOA (eliminates 15-20 pool starvation)
 DEFAULT_MIN_FNO_ADV_CR = 50.0     # Amihud (2002) / Zarattini-Aziz (2024) min 14d Average Daily Rupee Turnover (Rs.50 Cr/day) for liquid F&O
@@ -157,9 +164,29 @@ CLASSIC_SL_PROFILES = {
 FNO_INDEX_NAMES = {
     "NIFTY":      "NSE_INDEX|Nifty 50",
     "BANKNIFTY":  "NSE_INDEX|Nifty Bank",
+    "SENSEX":     "BSE_INDEX|SENSEX",
     "FINNIFTY":   "NSE_INDEX|Nifty Fin Service",
     "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
 }
+BSE_INDEX_SYMBOLS = frozenset({"SENSEX"})
+
+
+def get_default_start_time(mode: str = "STOCK_FNO") -> str:
+    """Mode-aware default live/causal start time: 10:00 IST for INDEX_OPTIONS, 09:35 IST for STOCK_FNO/CASH_EQUITY."""
+    return DEFAULT_START_TIME_INDEX if str(mode or "").upper() == "INDEX_OPTIONS" else DEFAULT_START_TIME_STOCK
+
+
+def get_default_audit_start(mode: str = "STOCK_FNO") -> str:
+    """Mode-aware default health audit start time: 09:45 IST for INDEX_OPTIONS, 09:35 IST for STOCK_FNO/CASH_EQUITY."""
+    return DEFAULT_AUDIT_START_INDEX if str(mode or "").upper() == "INDEX_OPTIONS" else DEFAULT_AUDIT_START_STOCK
+
+
+def resolve_mode_time(raw_val, mode: str, *, kind: str = "start") -> str:
+    """Resolve CLI/workflow time value ('auto'/empty -> mode-calibrated default; explicit HH:MM preserved)."""
+    s = str(raw_val or "").strip()
+    if (not s) or s.lower() == "auto":
+        return get_default_audit_start(mode) if kind == "audit" else get_default_start_time(mode)
+    return s
 
 # Comprehensive NSE F&O Sector Classification (drives P6 Sector Pack & P8 Max-1-Per-Sector Cap)
 NSE_SECTOR_GROUPS = {
@@ -749,7 +776,8 @@ def _upstox_get_json(url: str, timeout: int = 20, retries: int = 3):
 
 def load_nse_universe(ref_date=None):
     """
-    100% live dynamic NSE F&O & Index discovery from Upstox official NSE.json.gz master.
+    100% live dynamic NSE F&O + NSE/BSE Index (NIFTY, BANKNIFTY, SENSEX, FINNIFTY, MIDCPNIFTY)
+    discovery from Upstox official NSE.json.gz & BSE.json.gz masters (downloaded in parallel).
     """
     global _UNIVERSE_CACHE
     with _UNIVERSE_LOCK:
@@ -757,9 +785,21 @@ def load_nse_universe(ref_date=None):
             return _UNIVERSE_CACHE
 
         ref_d = ref_date or datetime.now(IST).date()
-        raw_gz = _http_get_bytes(MASTER_NSE_URL, timeout=35, retries=2)
-        items = json.loads(gzip.decompress(raw_gz).decode("utf-8")) if raw_gz else []
 
+        def _fetch_master(url):
+            try:
+                raw_gz = _http_get_bytes(url, timeout=35, retries=2)
+                return json.loads(gzip.decompress(raw_gz).decode("utf-8")) if raw_gz else []
+            except Exception:
+                return []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex_m:
+            fut_nse = ex_m.submit(_fetch_master, MASTER_NSE_URL)
+            fut_bse = ex_m.submit(_fetch_master, MASTER_BSE_URL)
+            nse_items = fut_nse.result() or []
+            bse_items = fut_bse.result() or []
+
+        items = nse_items + bse_items
         eq_by_sym = {}
         fno_meta = {}
         for it in items:
@@ -773,8 +813,11 @@ def load_nse_universe(ref_date=None):
                         "instrument_key": str(it.get("instrument_key") or ""),
                         "name": str(it.get("name") or sym),
                     }
-            elif seg == "NSE_FO" and itype in ("CE", "PE", "FUT"):
+            elif seg in ("NSE_FO", "BSE_FO") and itype in ("CE", "PE", "FUT"):
                 usym = str(it.get("underlying_symbol") or it.get("asset_symbol") or "").strip().upper()
+                # Strictly ingest BSE_FO ONLY for configured BSE benchmark indices (SENSEX) — never pollute NSE stocks
+                if seg == "BSE_FO" and usym not in BSE_INDEX_SYMBOLS:
+                    continue
                 exp_ms = it.get("expiry")
                 if not usym or not exp_ms:
                     continue
@@ -823,25 +866,29 @@ def load_nse_universe(ref_date=None):
                 diffs = sorted(round(strikes[i + 1] - strikes[i], 2) for i in range(len(strikes) - 1) if strikes[i + 1] > strikes[i])
                 step = diffs[len(diffs) // 2] if diffs else 0.0
 
+            near_lot = int(eb.get("lot_size") or fm["lot_size"])
             expiry_map = {
                 e_str: {
                     "strikes": sorted(fm["expiries"][e_str]["strikes"]),
                     "ce_keys": dict(fm["expiries"][e_str]["ce_keys"]),
                     "pe_keys": dict(fm["expiries"][e_str]["pe_keys"]),
-                    "lot_size": int(fm["expiries"][e_str].get("lot_size") or fm["lot_size"]),
+                    "lot_size": int(fm["expiries"][e_str].get("lot_size") or near_lot),
                 }
                 for e_str in exp_list
             }
 
             sec = get_stock_sector(usym)
             if usym in FNO_INDEX_NAMES:
+                is_bse_idx = usym in BSE_INDEX_SYMBOLS
                 indices.append({
                     "symbol": usym,
                     "kind": "INDEX",
                     "sector": "INDEX",
+                    "exchange": "BSE" if is_bse_idx else "NSE",
+                    "fo_segment": "BSE_FO" if is_bse_idx else "NSE_FO",
                     "instrument_key": FNO_INDEX_NAMES[usym],
                     "fut_key": near_fut_key,
-                    "lot_size": fm["lot_size"],
+                    "lot_size": near_lot,
                     "expiry": near_exp,
                     "strikes": strikes,
                     "step": step,
@@ -860,10 +907,12 @@ def load_nse_universe(ref_date=None):
                     "symbol": usym,
                     "kind": "STOCK",
                     "sector": sec,
+                    "exchange": "NSE",
+                    "fo_segment": "NSE_FO",
                     "instrument_key": eq["instrument_key"],
                     "fut_key": near_fut_key,
                     "name": eq["name"],
-                    "lot_size": fm["lot_size"],
+                    "lot_size": near_lot,
                     "expiry": near_exp,
                     "strikes": strikes,
                     "step": step,
@@ -7535,39 +7584,45 @@ def send_rvol_email(selected, total_scanned: int, mode: str, snap_label: str, or
 def _fetch_symbol_bundle(target, from_1m: date, to_d: date, include_intraday: bool, cutoff_dt):
     """
     Fetch 1m + Daily OHLCV bundle for a target.
-    Brian Shannon (Anchored VWAP) / CME & NSE Institutional Desk Standard:
+    Brian Shannon (Anchored VWAP) / CME & NSE/BSE Institutional Desk Standard:
       - Cash indices emit zero exchange volume (v=0). For kind=='INDEX' targets with a
         front-month Index Futures key ('fut_key'), fetch real tick-by-tick Volume, VWAP,
         RVOL, VPIN, Absorption & ORB from the Front-Month Index Futures contract, while
-        capturing Cash Index Spot LTP ('spot_ref_px') for exact ±5 ATM strike centering.
-      - Falls back cleanly to Cash Index Spot if Futures bars are unavailable.
+        capturing full Cash Index Spot 1m history ('spot_1m' + latest 'spot_ref_px') for
+        exact, strictly causal ±5 ATM strike centering across live & multi-day backtests.
+      - Falls back cleanly to Cash Index Spot if Futures bars are missing or too sparse
+        (e.g., thin BSE SENSEX futures sessions).
     """
     t_out = dict(target)
     use_key = str(t_out.get("instrument_key") or "")
     used_fut = False
-    if str(t_out.get("kind") or "") == "INDEX" and t_out.get("fut_key"):
-        fut_k = str(t_out["fut_key"])
-        b1m_f = fetch_upstox_candles(
-            fut_k, "1minute", from_1m, to_d,
+    if str(t_out.get("kind") or "") == "INDEX":
+        spot_1m = fetch_upstox_candles(
+            use_key, "1minute", from_1m, to_d,
             include_intraday=include_intraday, cutoff_dt=cutoff_dt,
         )
-        if len(b1m_f) >= 20:
-            use_key = fut_k
+        if spot_1m:
+            t_out["spot_ref_px"] = float(spot_1m[-1]["c"])
+            t_out["spot_1m"] = spot_1m
+        b1m_f = []
+        if t_out.get("fut_key"):
+            fut_k = str(t_out["fut_key"])
+            b1m_f = fetch_upstox_candles(
+                fut_k, "1minute", from_1m, to_d,
+                include_intraday=include_intraday, cutoff_dt=cutoff_dt,
+            )
+        spot_sess_set = {b["sess"] for b in spot_1m} if spot_1m else set()
+        fut_sess_set = {b["sess"] for b in b1m_f} if b1m_f else set()
+        fut_has_vol = any(float(b.get("v") or 0.0) > 0.0 for b in b1m_f) if b1m_f else False
+        fut_latest_ok = (not spot_sess_set) or (max(spot_sess_set) in fut_sess_set)
+        fut_coverage_ok = (not spot_sess_set) or (len(fut_sess_set) >= max(1, int(len(spot_sess_set) * 0.50)))
+        if len(b1m_f) >= 20 and fut_has_vol and fut_latest_ok and fut_coverage_ok:
+            use_key = str(t_out["fut_key"])
             b1m = b1m_f
             used_fut = True
             t_out["data_source"] = "INDEX_FUTURES"
-            # Capture Cash Index Spot close on target day for exact ATM option strike centering
-            spot_1m = fetch_upstox_candles(
-                str(t_out.get("instrument_key") or ""), "1minute", to_d - timedelta(days=3), to_d,
-                include_intraday=include_intraday, cutoff_dt=cutoff_dt,
-            )
-            if spot_1m:
-                t_out["spot_ref_px"] = float(spot_1m[-1]["c"])
         else:
-            b1m = fetch_upstox_candles(
-                use_key, "1minute", from_1m, to_d,
-                include_intraday=include_intraday, cutoff_dt=cutoff_dt,
-            )
+            b1m = spot_1m
             t_out["data_source"] = "INDEX_SPOT"
     else:
         b1m = fetch_upstox_candles(
@@ -7724,8 +7779,11 @@ def run_live_scan(args):
         print(f"[System 7] [ERROR] Set {ENV_UPSTOX_TOKEN} (or {ENV_FALLBACK_TOKEN}) before running live scan.")
         sys.exit(1)
 
-    start_min = _parse_hhmm_min(getattr(args, "start_time", DEFAULT_START_TIME), AUDIT_START_MIN)
-    audit_start_min = _parse_hhmm_min(getattr(args, "audit_start", DEFAULT_AUDIT_START), SESSION_OPEN_MIN + 30)
+    eff_start_str = resolve_mode_time(getattr(args, "start_time", "auto"), args.mode, kind="start")
+    eff_audit_str = resolve_mode_time(getattr(args, "audit_start", "auto"), args.mode, kind="audit")
+    default_start_m = AUDIT_START_MIN_INDEX if args.mode == "INDEX_OPTIONS" else AUDIT_START_MIN_STOCK
+    start_min = _parse_hhmm_min(eff_start_str, default_start_m)
+    audit_start_min = _parse_hhmm_min(eff_audit_str, SESSION_OPEN_MIN + 20 if args.mode != "INDEX_OPTIONS" else SESSION_OPEN_MIN + 30)
     min_p_score = int(getattr(args, "min_pillar_score", DEFAULT_MIN_PILLAR_SCORE))
     only_all_9 = bool(getattr(args, "only_all_9", False))
     friction_pct = float(getattr(args, "friction_pct", DEFAULT_FRICTION_PCT))
@@ -7736,7 +7794,7 @@ def run_live_scan(args):
     use_uoa_filter = bool(getattr(args, "uoa_filter", True))
     uoa_lookback = max(5, int(getattr(args, "uoa_lookback", DEFAULT_UOA_LOOKBACK_DAYS) or DEFAULT_UOA_LOOKBACK_DAYS))
     # Zarattini, Barbon & Aziz (2024, SSRN 4729284) + Pan & Poteshman (2006):
-    # Use >= 1.0x RVOL Stage-1 discovery floor for STOCK_FNO + UOA unless user explicitly passed --min-rvol.
+    # Use >= 1.5x RVOL Stage-1 discovery floor for STOCK_FNO + UOA unless user explicitly passed --min-rvol.
     raw_min_rvol = getattr(args, "min_rvol", None)
     eff_min_rvol = (
         float(raw_min_rvol)
@@ -7753,7 +7811,7 @@ def run_live_scan(args):
     if (not args.date) and (not args.time) and (not getattr(args, "allow_before_10", False)):
         if now_ist.weekday() < 5 and SESSION_OPEN_MIN <= (now_ist.hour * 60 + now_ist.minute) < start_min:
             wait_sec = max(1, (start_min - (now_ist.hour * 60 + now_ist.minute)) * 60 - now_ist.second)
-            print(f"[System 7] Waiting until {_fmt_min(start_min)} IST ({wait_sec}s)...", flush=True)
+            print(f"[System 7 | {args.mode}] Waiting until {_fmt_min(start_min)} IST ({wait_sec}s)...", flush=True)
             time.sleep(wait_sec)
             now_ist = datetime.now(IST)
 
@@ -7778,7 +7836,8 @@ def run_live_scan(args):
 
     from_1m = target_d - timedelta(days=24)
     inc_intra = (target_d >= now_ist.date())
-    print(f"[System 7 v3 | {args.strategy.upper()}] Fetching Upstox 1m + Daily data for {len(targets)} NSE symbols + NIFTY 50...", flush=True)
+    exch_lbl = "NSE/BSE" if args.mode == "INDEX_OPTIONS" else "NSE"
+    print(f"[System 7 v3 | {args.strategy.upper()} | {args.mode} @ {_fmt_min(start_min)} IST] Fetching Upstox 1m + Daily data for {len(targets)} {exch_lbl} symbols + NIFTY 50...", flush=True)
 
     nifty_ctx = {}
     try:
@@ -8038,7 +8097,7 @@ def run_live_scan(args):
                             bsm_abs_delta=float(si.get("est_delta") or 0.64),
                             dte_days=int(si.get("dte") or 15),
                             entry_px=float(row.get("entry_px") or 0.0),
-                            sl_px=float(row.get("spot_sl") or 0.0),
+                            sl_px=float(row.get("initial_sl") or row.get("spot_sl") or 0.0),
                             t1_px=float(row.get("target_1") or 0.0),
                             t2_px=float(row.get("target_2") or 0.0),
                         )
@@ -8535,7 +8594,9 @@ def run_backtest(args):
 
 def run_watch(args):
     iv = max(30, int(args.poll_interval or 180))
-    start_min = _parse_hhmm_min(getattr(args, "start_time", DEFAULT_START_TIME), AUDIT_START_MIN)
+    eff_start_str = resolve_mode_time(getattr(args, "start_time", "auto"), args.mode, kind="start")
+    default_start_m = AUDIT_START_MIN_INDEX if args.mode == "INDEX_OPTIONS" else AUDIT_START_MIN_STOCK
+    start_min = _parse_hhmm_min(eff_start_str, default_start_m)
     print(f"[System 7 v3 WATCH] Starts at {_fmt_min(start_min)} IST | Polling every {iv}s [{args.strategy.upper()} | {args.mode} | {args.orb_min}m]...", flush=True)
     try:
         while True:
@@ -8578,13 +8639,15 @@ def main():
     p.add_argument("--strike-steps", type=int, default=DEFAULT_INDEX_STRIKE_WINDOW,
                    help="Max strikes above & below Index spot in INDEX_OPTIONS mode (strictly capped <= 5; default: 5)")
     p.add_argument("--index-symbol", default="",
-                   help="Optional comma-separated index filter in INDEX_OPTIONS mode (e.g., NIFTY or NIFTY,BANKNIFTY; default: all)")
+                   help="Optional comma-separated index filter in INDEX_OPTIONS mode (e.g., NIFTY or NIFTY,BANKNIFTY,SENSEX; default: all)")
     p.add_argument("--friction-pct", type=float, default=DEFAULT_FRICTION_PCT,
-                   help="Round-trip NSE slippage + STT/GST/brokerage friction %% for P9.3 net expectancy (default: 0.12)")
+                   help="Round-trip NSE/BSE slippage + STT/GST/brokerage friction %% for P9.3 net expectancy (default: 0.12)")
     p.add_argument("--audit-log", default="",
                    help="Optional CSV path for P9.5 Immutable Forward Audit Journal (appends every signal's 10-pillar snapshot)")
-    p.add_argument("--start-time", default=DEFAULT_START_TIME, help="Live scanner start HH:MM IST (default: 10:00)")
-    p.add_argument("--audit-start", default=DEFAULT_AUDIT_START, help="Health evaluation start HH:MM IST (default: 09:45)")
+    p.add_argument("--start-time", default="auto",
+                   help="Live scanner start HH:MM IST, or 'auto' (default: 09:35 STOCK_FNO/CASH_EQUITY, 10:00 INDEX_OPTIONS)")
+    p.add_argument("--audit-start", default="auto",
+                   help="Health evaluation start HH:MM IST, or 'auto' (default: 09:35 STOCK_FNO/CASH_EQUITY, 09:45 INDEX_OPTIONS)")
     p.add_argument("--allow-before-10", action="store_true", default=False, help="Run live scan immediately even before --start-time")
     p.add_argument("--audit-action", default="report", choices=VALID_AUDIT_ACTIONS, help="Action on Stall Risk: report (default), exit_10, tight_sl")
     p.add_argument("--audit-fail-limit", type=int, default=DEFAULT_AUDIT_FAIL_LIMIT, choices=[1, 2, 3, 4],
