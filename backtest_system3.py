@@ -147,7 +147,7 @@ def _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, target_sess: str, cutoff
 def _bucket_exit_reason(status: str, exit_reason: str, t1_booked: bool = False, t2_booked: bool = False) -> str:
     st = str(status or "").upper()
     r = str(exit_reason or "").upper()
-    if st == "PENDING":
+    if st in ("PENDING", "EXPIRED") or "NO CONFIRMED SETUP" in r:
         return "UNTRIGGERED"
     if "TIME" in st or "TIME" in r or "STALL" in r:
         return "TIME_STOP"
@@ -178,6 +178,8 @@ def simulate_buy_only_option_trade(
     opt_t2_px: float,
     eod_min: int = 925,
     exit_min_override: int = -1,
+    underlying_exit_status: str = "",
+    underlying_anchored_sl: bool = True,
     lot_size: int = 0,
     lots: int = 1,
     rt_friction_pct: float = 0.45,
@@ -185,6 +187,11 @@ def simulate_buy_only_option_trade(
     """
     Strictly causal 3-stage (50% T1 / 30% T2 / 20% Runner) Buy-Only Option replay on actual 1m option bars.
     Starts strictly from the causal entry_min candle through eod_min.
+    Follows McMillan's underlying-anchored stop-loss discipline by default (underlying_anchored_sl=True):
+      - Before T1 is booked: stop-loss is governed by the underlying structural exit (exit_min_override)
+        rather than noisy 1-minute option bid-ask wicks, with a 2.0R closing-bar catastrophe guard.
+      - After T1/T2 is booked: active_sl steps up to breakeven (after T1) and T1 floor (after T2)
+        to lock in realized option gains on remaining runner lots.
     Returns dict with exact option entry/exit prices, net % return, net R-multiple, peak R, MAE R, and INR P&L.
     """
     if not opt_bars_day or entry_min < 0:
@@ -200,16 +207,21 @@ def simulate_buy_only_option_trade(
         return None
 
     # Scale SL / T1 / T2 offsets cleanly to the actual causal option entry fill price
+    # Enforce a 4.0% minimum option risk floor so trailed breakeven stops can NEVER collapse risk_pts to ₹0.05
     base_ent = float(opt_entry_px or ent_px)
-    risk_pts = max(0.05, (base_ent - float(opt_sl_px or 0.0)) if (opt_sl_px and base_ent > opt_sl_px) else ent_px * 0.12)
+    min_risk_pts = max(0.05, ent_px * 0.04)
+    raw_risk = (base_ent - float(opt_sl_px or 0.0)) if (opt_sl_px and base_ent > opt_sl_px) else ent_px * 0.12
+    risk_pts = max(min_risk_pts, raw_risk)
     t1_pts = max(0.05, (float(opt_t1_px or 0.0) - base_ent) if (opt_t1_px and opt_t1_px > base_ent) else risk_pts * 1.2)
     t2_pts = max(t1_pts + 0.05, (float(opt_t2_px or 0.0) - base_ent) if (opt_t2_px and opt_t2_px > base_ent) else risk_pts * 2.0)
 
     sl_lv = max(0.05, ent_px - risk_pts)
+    catastrophe_sl_lv = max(0.05, ent_px - (2.0 * risk_pts))
     t1_lv = ent_px + t1_pts
     t2_lv = ent_px + t2_pts
     rt_cost = max(0.05, ent_px * (float(rt_friction_pct or 0.45) / 100.0))
-    net_risk = max(0.05, risk_pts + rt_cost)
+    net_risk = max(min_risk_pts, risk_pts + rt_cost)
+    u_exit_st = str(underlying_exit_status or "").upper()
 
     rem = 1.0
     realized_pts = 0.0
@@ -237,8 +249,8 @@ def simulate_buy_only_option_trade(
         if idx_b == 0:
             continue
 
-        # Conservative intrabar sequencing: check protective SL before targets on the same bar
-        if lo <= active_sl:
+        # 1) Profit-lock trailing stop (post-T1 breakeven / post-T2 T1-floor), or raw option SL if anchored mode is disabled
+        if (t1_hit or not underlying_anchored_sl) and lo <= active_sl:
             realized_pts += rem * (active_sl - ent_px)
             rem = 0.0
             exit_px = active_sl
@@ -247,6 +259,17 @@ def simulate_buy_only_option_trade(
             status = "PROFIT_EXIT" if (realized_pts - rt_cost) > 0.0 else "SL_HIT"
             break
 
+        # 2) Pre-T1 catastrophe closing guard under McMillan underlying-anchored SL (protects against severe IV collapse)
+        if underlying_anchored_sl and (not t1_hit) and cl <= catastrophe_sl_lv:
+            realized_pts += rem * (cl - ent_px)
+            rem = 0.0
+            exit_px = cl
+            exit_min = bm
+            exit_reason = "OPT_CATASTROPHE_SL"
+            status = "SL_HIT"
+            break
+
+        # 3) 3-Stage Option Profit Booking (50% T1 / 30% T2 / 20% Runner)
         if (not t1_hit) and hi >= t1_lv:
             t1_hit = True
             realized_pts += 0.50 * (t1_lv - ent_px)
@@ -261,14 +284,25 @@ def simulate_buy_only_option_trade(
             active_sl = max(active_sl, t1_lv)  # Lock T1 floor on final 20% runner
             status = "IN_TREND"
 
-        # If underlying engine triggered a structural/time-stop exit at exit_min_override, close remaining qty causally
+        # 4) Underlying structural SL / time-stop / profit exit at exit_min_override (McMillan underlying anchor)
         if exit_min_override > 0 and bm >= exit_min_override and rem > 0.0:
             realized_pts += rem * (cl - ent_px)
             rem = 0.0
             exit_px = cl
             exit_min = bm
-            exit_reason = "UNDERLYING_EXIT"
-            status = "PROFIT_EXIT" if (realized_pts - rt_cost) > 0.0 else "TIME_STOP"
+            net_now = realized_pts - rt_cost
+            if "SL" in u_exit_st:
+                exit_reason = "UNDERLYING_SL_HIT"
+                status = "PROFIT_EXIT" if net_now > 0.0 else "SL_HIT"
+            elif "TIME" in u_exit_st:
+                exit_reason = "UNDERLYING_TIME_STOP"
+                status = "PROFIT_EXIT" if net_now > 0.0 else "TIME_STOP"
+            elif "PROFIT" in u_exit_st:
+                exit_reason = "UNDERLYING_PROFIT"
+                status = "PROFIT_EXIT" if net_now > 0.0 else "SL_HIT"
+            else:
+                exit_reason = "UNDERLYING_EXIT"
+                status = "PROFIT_EXIT" if net_now > 0.0 else "TIME_STOP"
             break
 
     if rem > 0.0:
@@ -349,7 +383,7 @@ def compute_stats(trades, win_r: float = 0.10):
             "win_rate": 0.0, "net_r": 0.0, "avg_r": 0.0, "avg_peak_r": 0.0,
             "avg_mae_r": 0.0, "profit_factor": 0.0, "max_dd_r": 0.0,
             "max_win_r": 0.0, "max_loss_r": 0.0,
-            "opt_count": 0, "opt_avg_ret_pct": 0.0, "opt_net_pnl_inr": 0.0,
+            "opt_count": 0, "opt_avg_ret_pct": 0.0, "opt_net_pnl_inr": 0.0, "opt_inr_pf": 0.0,
         }
     rs = [float(t["r_mult"]) for t in trades]
     peaks = [float(t["peak_r"]) for t in trades]
@@ -376,6 +410,9 @@ def compute_stats(trades, win_r: float = 0.10):
     opt_trades = [t for t in trades if t.get("opt_sim") == "REAL_OPT_1M"]
     opt_avg_ret = (sum(float(t.get("opt_ret_pct") or 0.0) for t in opt_trades) / len(opt_trades)) if opt_trades else 0.0
     opt_net_inr = sum(float(t.get("opt_pnl_inr") or 0.0) for t in opt_trades) if opt_trades else 0.0
+    opt_gw_inr = sum(float(t.get("opt_pnl_inr") or 0.0) for t in opt_trades if float(t.get("opt_pnl_inr") or 0.0) > 0.0)
+    opt_gl_inr = abs(sum(float(t.get("opt_pnl_inr") or 0.0) for t in opt_trades if float(t.get("opt_pnl_inr") or 0.0) < 0.0))
+    opt_inr_pf = (opt_gw_inr / opt_gl_inr) if opt_gl_inr > 1e-9 else (99.99 if opt_gw_inr > 0.0 else 0.0)
 
     return {
         "count": n,
@@ -394,6 +431,7 @@ def compute_stats(trades, win_r: float = 0.10):
         "opt_count": len(opt_trades),
         "opt_avg_ret_pct": opt_avg_ret,
         "opt_net_pnl_inr": opt_net_inr,
+        "opt_inr_pf": opt_inr_pf,
     }
 
 
@@ -449,7 +487,8 @@ def print_backtest_report(trades, untriggered_cnt: int, args, start_dt, end_dt, 
     if overall["opt_count"] > 0:
         print(
             f"Real Option 1m:  {overall['opt_count']}/{overall['count']} trades replayed on actual option candles | "
-            f"Avg Opt Return: {overall['opt_avg_ret_pct']:+.2f}% | Total Est. P&L: Rs.{overall['opt_net_pnl_inr']:+,.0f}"
+            f"Avg Opt Return: {overall['opt_avg_ret_pct']:+.2f}% | INR PF: {overall['opt_inr_pf']:.2f} | "
+            f"Total Est. P&L: Rs.{overall['opt_net_pnl_inr']:+,.0f}"
         )
 
     _print_stats_table(
@@ -505,6 +544,28 @@ def print_backtest_report(trades, untriggered_cnt: int, args, start_dt, end_dt, 
         args.win_r,
     )
 
+    def _regime_align(t):
+        rg = str(t.get("regime") or "").upper()
+        sd = str(t.get("side") or "").upper()
+        if ("BULL" in rg and sd == "LONG") or ("BEAR" in rg and sd == "SHORT"):
+            return "WITH_TREND"
+        if ("BULL" in rg and sd == "SHORT") or ("BEAR" in rg and sd == "LONG"):
+            return "COUNTER_TREND"
+        if "ROTATION" in rg:
+            return "SECTOR_ROTATION"
+        return "CHOP / SELECTIVE"
+
+    _print_stats_table(
+        "BREAKDOWN BY REGIME ALIGNMENT",
+        [
+            ("WITH_TREND", [t for t in trades if _regime_align(t) == "WITH_TREND"]),
+            ("CHOP / SELECTIVE", [t for t in trades if _regime_align(t) == "CHOP / SELECTIVE"]),
+            ("SECTOR_ROTATION", [t for t in trades if _regime_align(t) == "SECTOR_ROTATION"]),
+            ("COUNTER_TREND", [t for t in trades if _regime_align(t) == "COUNTER_TREND"]),
+        ],
+        args.win_r,
+    )
+
     buckets = sorted({t["exit_bucket"] for t in trades})
     _print_stats_table(
         "BREAKDOWN BY EXIT REASON",
@@ -551,6 +612,7 @@ def _build_trade_record(
     in_l1: bool,
     in_l2: bool,
     opt_sim_res=None,
+    scan_min: int = -1,
 ):
     """Combine causal scan-time selection metadata with EOD forward outcome into one normalized trade dict."""
     si = scan_row.get("strike_info") or {}
@@ -558,22 +620,47 @@ def _build_trade_record(
     pa = si.get("pure_alpha") if isinstance(si.get("pure_alpha"), dict) else {}
     uoa = scan_row.get("uoa_ctx") if isinstance(scan_row.get("uoa_ctx"), dict) else {}
 
-    # Underlying outcome from EOD evaluation
-    eod_status = str(eod_row.get("status") or "PENDING")
-    if eod_status == "PENDING" and not eod_row.get("entry_time"):
-        return None  # Never triggered by EOD
+    # Underlying outcome from EOD evaluation — exclude PENDING / EXPIRED / never-triggered setups
+    eod_status = str(eod_row.get("status") or "PENDING").upper()
+    entry_time_str = str(eod_row.get("entry_time") or "").strip()
+    if eod_status in ("PENDING", "EXPIRED") or not entry_time_str:
+        return None  # Never triggered by EOD (untriggered watchlist, NOT an executed trade)
+
+    # Strict Zero Look-Ahead Causal Entry Enforcement:
+    # A trader scanning at scan_time CANNOT enter retroactively before scan_time or enter a trade already closed!
+    ent_m = _parse_hhmm_min(entry_time_str, -1)
+    ext_t_raw = str(eod_row.get("exit_time") or "").strip()
+    ext_m = _parse_hhmm_min(ext_t_raw, -1) if ext_t_raw else -1
+    if scan_min > 0 and ext_m > 0 and ext_m <= scan_min:
+        return None  # Already exited before scan_time
+
+    is_opt_mode = (args.mode != "CASH_EQUITY")
+    opt_type = str(si.get("opt_type") or ("CE" if scan_row.get("side") == "LONG" else "PE")).upper() if is_opt_mode else "EQ"
+    raw_side = str(scan_row.get("side") or "").upper()
+    norm_side = ("LONG" if opt_type == "CE" else "SHORT") if (is_opt_mode and opt_type in ("CE", "PE")) else raw_side
 
     risk_pct_u = max(float(eod_row.get("risk_pct") or 0.5), 0.10)
     fric_r = float(args.friction_pct or s7.DEFAULT_FRICTION_PCT) / risk_pct_u
-    raw_u_r = float(
-        eod_row.get("realized_r")
-        if eod_status in ("PROFIT_EXIT", "TIME_STOP", "SL_HIT")
-        else eod_row.get("move_r", 0.0)
-    )
+    if scan_min > 0 and ent_m >= 0 and ent_m < scan_min:
+        # Causal fill happens at scan_time (not retroactive breakout price!) -> re-anchor underlying_r from scan_time LTP
+        causal_entry_time = s7._fmt_min(scan_min)
+        u_fill_px = float(scan_row.get("spot_ref_px") if scan_row.get("is_option_strike") else (scan_row.get("ltp") or 0.0))
+        if u_fill_px <= 0.0:
+            u_fill_px = float(eod_row.get("entry_px") or 0.0)
+        u_exit_px = float(eod_row.get("exit_px") or eod_row.get("ltp") or u_fill_px)
+        u_risk_dist = max(float(eod_row.get("risk_dist") or 0.0), u_fill_px * (risk_pct_u / 100.0), s7.EPS)
+        u_sgn = 1.0 if norm_side == "LONG" else -1.0
+        raw_u_r = ((u_exit_px - u_fill_px) * u_sgn) / u_risk_dist
+        causal_entry_px = round(u_fill_px, 2)
+    else:
+        causal_entry_time = entry_time_str
+        causal_entry_px = round(float(eod_row.get("entry_px") or scan_row.get("entry_px") or 0.0), 2)
+        raw_u_r = float(
+            eod_row.get("realized_r")
+            if eod_status in ("PROFIT_EXIT", "TIME_STOP", "SL_HIT", "TRAIL_EXIT", "TIME_VWAP_EXIT", "EOD_EXIT")
+            else eod_row.get("move_r", 0.0)
+        )
     u_net_r = round(raw_u_r - fric_r, 3)
-
-    is_opt_mode = (args.mode != "CASH_EQUITY")
-    opt_type = str(si.get("opt_type") or ("CE" if scan_row.get("side") == "LONG" else "PE")) if is_opt_mode else "EQ"
 
     if isinstance(opt_sim_res, dict):
         primary_r = float(opt_sim_res["opt_net_r"])
@@ -612,7 +699,7 @@ def _build_trade_record(
         "mode": args.mode,
         "symbol": str(scan_row.get("symbol") or ""),
         "sector": str(scan_row.get("sector") or ""),
-        "side": str(scan_row.get("side") or ""),
+        "side": norm_side,
         "action": str(scan_row.get("action_label") or ""),
         "playbook": str(scan_row.get("playbook") or ""),
         "regime": str(regime_bias or ""),
@@ -636,8 +723,8 @@ def _build_trade_record(
         "bsm_drag_pct": round(float(po.get("theta_iv_drag_pct") or 0.0), 1) if po.get("ready") else 0.0,
         "pure_alpha_pct": round(float(pa.get("opt_alpha_pct") or 0.0), 1) if pa.get("has_live_alpha") else 0.0,
         "uoa_verdict": str(uoa.get("verdict") or ""),
-        "entry_time": str(eod_row.get("entry_time") or scan_row.get("entry_time") or ""),
-        "entry_px": round(float(eod_row.get("entry_px") or scan_row.get("entry_px") or 0.0), 2),
+        "entry_time": causal_entry_time,
+        "entry_px": causal_entry_px,
         "exit_time": final_exit_t,
         "exit_px": final_exit_px,
         "status": final_status,
@@ -990,10 +1077,11 @@ def run_backtest(args):
                             si["payoff_opt"] = s7.compute_bsm_stressed_payoff_optimizer(
                                 spot_px=float(row.get("ltp") or 0.0), strike_px=float(si.get("strike") or 0.0),
                                 opt_type=otype, entry_px=float(row.get("entry_px") or 0.0),
-                                sl_px=float(row.get("spot_sl") or 0.0), t1_px=float(row.get("target_1") or 0.0),
+                                sl_px=float(row.get("initial_sl") or row.get("spot_sl") or 0.0), t1_px=float(row.get("target_1") or 0.0),
                                 t2_px=float(row.get("target_2") or 0.0), opt_ltp=real_ltp,
                                 dte_days=int(si.get("dte") or 15), iv_ann=(iv_s if iv_s is not None else rv_s),
                                 rv_ann=rv_s, high_extrinsic_burden=ie_r["high_extrinsic_burden"],
+                                min_rr_t1=getattr(s7, "DEFAULT_BUY_ONLY_MIN_RR_STOCK", 1.00),
                             )
                             # Re-sync P5 S5.3 on hydrated option bars
                             _pa_r = si.get("pure_alpha") or {}
@@ -1024,7 +1112,8 @@ def run_backtest(args):
                 selected = s7.apply_portfolio_pillar8_and_rank(
                     selected, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
                 )
-            if args.only_all_10:
+            enforce_all10 = args.only_all_10 or (args.mode == "STOCK_FNO" and args.strategy != "classic" and not args.allow_sub_10)
+            if enforce_all10:
                 selected = [r for r in selected if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
             if args.mode == "STOCK_FNO" and args.only_intraday_pos:
                 selected = [
@@ -1063,24 +1152,31 @@ def run_backtest(args):
                     continue
 
                 # Optional real option 1m replay if the selected strike's 1m option candles were cached
+                # Strict Zero Look-Ahead: clamp option fill strictly to max(entry_min, scan_min)
                 opt_sim_res = None
                 si_p = pick.get("strike_info") or {}
                 po_p = si_p.get("payoff_opt") if isinstance(si_p.get("payoff_opt"), dict) else {}
                 ok_p = str(si_p.get("opt_key") or "")
-                ent_t_str = str(eod_ev.get("entry_time") or "")
-                if args.mode == "STOCK_FNO" and ok_p and opt_bars_cache.get(ok_p) and ent_t_str:
+                ent_t_str = str(eod_ev.get("entry_time") or "").strip()
+                ent_m = _parse_hhmm_min(ent_t_str, -1) if ent_t_str else -1
+                ext_m = _parse_hhmm_min(str(eod_ev.get("exit_time") or ""), -1) if eod_ev.get("exit_time") else -1
+                if ext_m > 0 and ext_m <= scan_min:
+                    day_untrig += 1
+                    continue
+                exec_ent_m = max(ent_m, scan_min) if ent_m >= 0 else -1
+                if args.mode == "STOCK_FNO" and ok_p and opt_bars_cache.get(ok_p) and exec_ent_m >= 0:
                     day_ob_eod = [b for b in opt_bars_cache[ok_p] if b["sess"] == sess and int(b["min"]) <= eod_min]
-                    ent_m = _parse_hhmm_min(ent_t_str, -1)
-                    ext_m = _parse_hhmm_min(str(eod_ev.get("exit_time") or ""), -1) if eod_ev.get("exit_time") else -1
                     opt_sim_res = simulate_buy_only_option_trade(
                         day_ob_eod,
-                        entry_min=ent_m,
+                        entry_min=exec_ent_m,
                         opt_entry_px=float(po_p.get("p_entry_bsm") or si_p.get("opt_px_used") or 0.0),
                         opt_sl_px=float(po_p.get("p_sl_bsm") or 0.0),
                         opt_t1_px=float(po_p.get("p_t1_bsm") or 0.0),
                         opt_t2_px=float(po_p.get("p_t2_bsm") or 0.0),
                         eod_min=eod_min,
                         exit_min_override=ext_m,
+                        underlying_exit_status=str(eod_ev.get("status") or ""),
+                        underlying_anchored_sl=True,
                         lot_size=int(si_p.get("lot_size") or 0),
                         lots=_extract_lots_from_qty_label(pick.get("qty_label") or ""),
                     )
@@ -1089,7 +1185,7 @@ def run_backtest(args):
                 tr = _build_trade_record(
                     sess, pick, eod_ev, args=args, regime_bias=day_regimes[sess],
                     in_both=(uid in both_uids), in_l1=(uid in l1_uids), in_l2=(uid in l2_uids),
-                    opt_sim_res=opt_sim_res,
+                    opt_sim_res=opt_sim_res, scan_min=scan_min,
                 )
                 if tr is None:
                     day_untrig += 1
@@ -1186,24 +1282,33 @@ def run_backtest(args):
                         expiry_choice=expiry_choice,
                     )
                 u_eod = u_eod_cache.get(usym)
-                if not u_eod or (u_eod.get("status") == "PENDING" and not u_eod.get("entry_time")):
+                u_st = str((u_eod or {}).get("status") or "PENDING").upper()
+                u_et = str((u_eod or {}).get("entry_time") or "").strip()
+                if not u_eod or u_st in ("PENDING", "EXPIRED") or not u_et:
                     day_untrig += 1
                     continue
 
                 si_p = pick.get("strike_info") or {}
+                po_idx = si_p.get("payoff_opt") if isinstance(si_p.get("payoff_opt"), dict) else {}
                 ok_p = str(si_p.get("opt_key") or "")
                 day_ob_eod = [b for b in (opt_bars_cache.get(ok_p) or []) if b["sess"] == sess and int(b["min"]) <= eod_min]
-                ent_m = _parse_hhmm_min(str(u_eod.get("entry_time") or pick.get("entry_time") or ""), -1)
+                ent_m = _parse_hhmm_min(u_et, -1)
                 ext_m = _parse_hhmm_min(str(u_eod.get("exit_time") or ""), -1) if u_eod.get("exit_time") else -1
+                if ext_m > 0 and ext_m <= scan_min:
+                    day_untrig += 1
+                    continue
+                exec_ent_m = max(ent_m, scan_min) if ent_m >= 0 else -1
                 opt_sim_res = simulate_buy_only_option_trade(
                     day_ob_eod,
-                    entry_min=ent_m,
-                    opt_entry_px=float(pick.get("entry_px") or 0.0),
-                    opt_sl_px=float(pick.get("spot_sl") or 0.0),
-                    opt_t1_px=float(pick.get("target_1") or 0.0),
-                    opt_t2_px=float(pick.get("target_2") or 0.0),
+                    entry_min=exec_ent_m,
+                    opt_entry_px=float(po_idx.get("p_entry_bsm") or pick.get("entry_px") or 0.0),
+                    opt_sl_px=float(po_idx.get("p_sl_bsm") or pick.get("initial_sl") or pick.get("spot_sl") or 0.0),
+                    opt_t1_px=float(po_idx.get("p_t1_bsm") or pick.get("target_1") or 0.0),
+                    opt_t2_px=float(po_idx.get("p_t2_bsm") or pick.get("target_2") or 0.0),
                     eod_min=eod_min,
                     exit_min_override=ext_m,
+                    underlying_exit_status=u_st,
+                    underlying_anchored_sl=True,
                     lot_size=int(si_p.get("lot_size") or 0),
                     lots=_extract_lots_from_qty_label(pick.get("qty_label") or ""),
                 )
@@ -1211,7 +1316,7 @@ def run_backtest(args):
                 tr = _build_trade_record(
                     sess, pick, u_eod, args=args, regime_bias=day_regimes[sess],
                     in_both=(uid in both_uids), in_l1=(uid in l1_uids), in_l2=(uid in l2_uids),
-                    opt_sim_res=opt_sim_res,
+                    opt_sim_res=opt_sim_res, scan_min=scan_min,
                 )
                 if tr is None:
                     day_untrig += 1
@@ -1253,7 +1358,9 @@ def parse_args():
     p.add_argument("--top-n", type=int, default=s7.DEFAULT_TOP_LIST_N, help="Max picks per day from chosen list (default: 5)")
     p.add_argument("--win-r", type=float, default=0.10, help="Minimum Net R-multiple to count as a win (default: 0.10)")
     p.add_argument("--closed-only", dest="include_open_eod", action="store_false", default=True, help="Exclude trades still open at EOD")
-    p.add_argument("--only-all-10", action="store_true", default=False, help="Strictly backtest 10/10 pillar picks only")
+    p.add_argument("--only-all-10", action="store_true", default=False, help="Strictly backtest 10/10 pillar picks only (default ON for STOCK_FNO)")
+    p.add_argument("--allow-sub-10", dest="allow_sub_10", action="store_true", default=False,
+                   help="Allow <=9/10 pillar stocks in STOCK_FNO backtest (default: OFF — STOCK_FNO enforces 10/10 ELITE)")
     p.add_argument("--only-intraday-pos", dest="only_intraday_pos", action="store_true", default=True,
                    help="Strictly trade Buy-Only strikes passing Intraday +ve BSM payoff gate (default: ON)")
     p.add_argument("--allow-neg-opt", dest="only_intraday_pos", action="store_false",
