@@ -1,296 +1,308 @@
 #!/usr/bin/env python3
 """
-Historical Backtest & Win-Rate Runner for System4.py (System 3.0 Engine)
-Uses System4.py's exact 3-Lock Kinetic + Black-Scholes |Delta| + Volume + Swing engine
-across a date range using your existing UPSTOX_ACCESS_TOKEN environment variable (no emails sent).
+Historical Backtest & Win-Rate Runner for System7_RVOL_ORB.py (System 7 v3 Engine)
+Runs strictly causal 2-phase historical simulation (zero look-ahead) using System7_RVOL_ORB.py's
+exact latest 10-Pillar Empirical Cascade + Dual Top-5 + Buy-Only Intraday Positive BSM Payoff +
+Deep-ITM IV Shield + Pure Option Value / Live Alpha + 14-Day UOA Option-Chain engine across a
+date range using your existing UPSTOX_ACCESS_TOKEN environment variable (no emails sent).
+
+How Causal 2-Phase Backtesting Works (Zero Look-Ahead):
+  - Phase 1 (--scan-time, default 10:00 IST):
+      Slices all 1-minute candles strictly up to --scan-time, evaluates Stage-1 + Market Regime +
+      Playability Funnel + Stage-2 UOA & Buy-Only Intraday BSM Payoff + Pillar-8 Cascade Ranking,
+      and locks in the exact Top-N Dual-List picks you would have seen live at --scan-time.
+  - Phase 2 (--eod-time, default 15:30 IST):
+      Plays those locked-in picks forward through --eod-time on full session 1m bars (and directly
+      on real 1m option contract bars whenever available) to measure true win rate, Net R, Peak R,
+      MAE R, Profit Factor, Max Drawdown, real Option % Return, and INR P&L.
 
 Usage:
-  python3 backtest_system3.py --mode INDEX_OPTIONS --start-date 2026-11-10 --end-date 2026-11-20
-  python3 backtest_system3.py --mode INDEX_OPTIONS --start-date 2026-11-23 --end-date 2026-11-27 --expiry CURRENT
-  python3 backtest_system3.py --mode STOCK_FNO --start-date 2026-11-17 --end-date 2026-11-20 --win-r 0.10
-  python3 backtest_system3.py --mode SWING_FNO --start-date 2026-11-17 --end-date 2026-11-27 --csv-out swing_backtest.csv
+  python3 backtest_system7.py --mode STOCK_FNO --start-date 2026-11-17 --end-date 2026-12-11
+  python3 backtest_system7.py --mode STOCK_FNO --start-date 2026-12-01 --end-date 2026-12-11 --scan-time 10:00 --list-filter both
+  python3 backtest_system7.py --mode INDEX_OPTIONS --start-date 2026-12-01 --end-date 2026-12-11 --expiry current
+  python3 backtest_system7.py --mode INDEX_OPTIONS --start-date 2026-12-01 --end-date 2026-12-11 --track BANKNIFTY --all-strikes
+  python3 backtest_system7.py --mode CASH_EQUITY --start-date 2026-12-01 --end-date 2026-12-11 --csv-out cash_bt.csv
 """
 import os
+import re
 import sys
 import csv
 import time
 import argparse
 import concurrent.futures
-from datetime import datetime, timedelta, time as dtime
+from datetime import datetime, timedelta
 
-# Ensure System4.py in the same directory is importable
+# Ensure System7_RVOL_ORB.py in the same directory is importable
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-import System5 as s3
+import System7_RVOL_ORB as s7
 
 
-def _parse_date(s):
+def _parse_date(s: str):
     return datetime.strptime(s.strip(), "%Y-%m-%d").date()
 
 
-def _parse_hhmm(s):
-    h, m = str(s).strip().split(":")[:2]
-    return dtime(int(h), int(m))
-
-
-def _iter_weekdays(start_dt, end_dt):
-    cur = start_dt
-    while cur <= end_dt:
-        if cur.weekday() < 5:
-            yield cur
-        cur += timedelta(days=1)
-
-
-def _bucket_exit_reason(reason, survived=False):
-    if survived:
-        return "SURVIVED_EOD"
-    r = str(reason or "").strip()
-    if "Profit Lock" in r:
-        return "Profit Lock"
-    if "Delta Trail" in r:
-        return "Delta Trail SL"
-    if "Delta Swing Floor" in r:
-        return "Delta Swing Floor"
-    if "Hard stop" in r:
-        return "Hard Stop"
-    if "IV Crush" in r:
-        return "IV Crush"
-    if "Kinetic SL" in r:
-        return "Kinetic SL"
-    return r[:32] or "Other Exit"
-
-
-def extract_trades_from_row(trade_date, row, include_open_eod=True):
-    """Extract every completed (killed) attempt and optional EOD-surviving anchor from an EOD row."""
-    trades = []
-    sym = str(row.get("Symbol") or "")
-    base_atr = float(row.get("BaseAtr", 0.0) or 0.0)
-    if base_atr <= 0:
-        return trades
-
-    is_pe = s3._is_pe_symbol(sym)
-    is_ce = s3._is_ce_symbol(sym)
-    is_opt = is_ce or is_pe
-    opt_type = "CE" if is_ce else ("PE" if is_pe else "EQ")
-    sector = str(row.get("Sector") or s3.DEFAULT_UNMAPPED_SECTOR)
-
-    def _market_dir(raw_dir):
-        if raw_dir == "BULL" and is_pe:
-            return "BEAR"
-        if raw_dir == "BEAR" and is_pe:
-            return "BULL"
-        return raw_dir
-
-    kills = list(row.get("Kills") or [])
-    kills.sort(key=lambda k: (str(k.get("anchor_date", "")), str(k.get("anchor_time", ""))))
-
-    attempt_counters = {"BULL": 0, "BEAR": 0}
-    prior_r_by_dir = {"BULL": [], "BEAR": []}
-
-    for k in kills:
-        raw_dir = str(k.get("dir") or "").upper()
-        if raw_dir not in ("BULL", "BEAR"):
-            continue
-        if s3.OPTIONS_BUYING_ONLY and is_opt and raw_dir != "BULL":
-            continue
-        ap = float(k.get("anchor_price", 0.0) or 0.0)
-        kp = float(k.get("killed_price", 0.0) or 0.0)
-        pk = float(k.get("peak_price", 0.0) or 0.0)
-        if ap <= 0 or kp <= 0:
-            continue
-
-        attempt_counters[raw_dir] += 1
-        att_num = attempt_counters[raw_dir]
-        k_atr = float(k.get("eff_atr") or base_atr)
-        r_mult = float(s3._kill_r_multiple(k, base_atr))
-        peak_r = ((pk - ap) / k_atr if raw_dir == "BULL" else (ap - pk) / k_atr) if (pk > 0 and k_atr > 0) else r_mult
-        move_pct = ((kp - ap) / ap) * 100.0 if raw_dir == "BULL" else ((ap - kp) / ap) * 100.0
-
-        prior_rs = prior_r_by_dir[raw_dir]
-        if att_num == 1:
-            popup_type = "1ST-TIME"
-        elif s3._prior_attempts_qualify(prior_rs):
-            popup_type = "RE-ANCHOR+"
-        else:
-            popup_type = "RE-ANCHOR*"
-        prior_rs.append(r_mult)
-
-        anc_date = str(k.get("anchor_date") or trade_date.strftime("%Y-%m-%d"))
-        trades.append({
-            "date": trade_date.strftime("%Y-%m-%d"),
-            "anchor_date": anc_date,
-            "symbol": sym,
-            "sector": sector,
-            "opt_type": opt_type,
-            "direction": _market_dir(raw_dir),
-            "premium_dir": raw_dir,
-            "attempt": att_num,
-            "popup_type": popup_type,
-            "anchor_time": str(k.get("anchor_time") or "-"),
-            "anchor_price": round(ap, 2),
-            "anchor_delta": round(float(k.get("anchor_delta", 0.0) or 0.0), 3),
-            "exit_time": str(k.get("killed_time") or "-"),
-            "exit_price": round(kp, 2),
-            "status": "CLOSED",
-            "exit_bucket": _bucket_exit_reason(k.get("reason"), survived=False),
-            "exit_reason": str(k.get("reason") or ""),
-            "r_mult": round(r_mult, 3),
-            "peak_r": round(peak_r, 3),
-            "move_pct": round(move_pct, 2),
-        })
-
-    # Surviving EOD anchor
-    if include_open_eod and row.get("State") != "[STOPPED]" and float(row.get("AnchorPrice", 0.0) or 0.0) > 0:
-        raw_dir = str(row.get("PremiumDir") or row.get("AnchorDir") or "").upper()
-        if raw_dir in ("BULL", "BEAR") and not (s3.OPTIONS_BUYING_ONLY and is_opt and raw_dir != "BULL"):
-            ap = float(row["AnchorPrice"])
-            ltp = float(row.get("LTP", 0.0) or 0.0)
-            pk = float(row.get("PeakPrice", 0.0) or 0.0)
-            if ltp > 0:
-                attempt_counters[raw_dir] += 1
-                att_num = attempt_counters[raw_dir]
-                r_mult = (ltp - ap) / base_atr if raw_dir == "BULL" else (ap - ltp) / base_atr
-                peak_r = ((pk - ap) / base_atr if raw_dir == "BULL" else (ap - pk) / base_atr) if pk > 0 else r_mult
-                move_pct = ((ltp - ap) / ap) * 100.0 if raw_dir == "BULL" else ((ap - ltp) / ap) * 100.0
-
-                prior_rs = prior_r_by_dir[raw_dir]
-                if att_num == 1:
-                    popup_type = "1ST-TIME"
-                elif s3._prior_attempts_qualify(prior_rs):
-                    popup_type = "RE-ANCHOR+"
-                else:
-                    popup_type = "RE-ANCHOR*"
-
-                cp_dt = row.get("CheckpointTime")
-                exit_t = cp_dt.strftime("%H:%M") if hasattr(cp_dt, "strftime") else "15:30"
-                anc_date = str(row.get("AnchorDate") or trade_date.strftime("%Y-%m-%d"))
-                trades.append({
-                    "date": trade_date.strftime("%Y-%m-%d"),
-                    "anchor_date": anc_date,
-                    "symbol": sym,
-                    "sector": sector,
-                    "opt_type": opt_type,
-                    "direction": _market_dir(raw_dir),
-                    "premium_dir": raw_dir,
-                    "attempt": att_num,
-                    "popup_type": popup_type,
-                    "anchor_time": str(row.get("ActiveAnchor") or "-").replace("*", ""),
-                    "anchor_price": round(ap, 2),
-                    "anchor_delta": round(float(row.get("AnchorDelta", 0.0) or 0.0), 3),
-                    "exit_time": exit_t,
-                    "exit_price": round(ltp, 2),
-                    "status": "SURVIVED_EOD",
-                    "exit_bucket": "SURVIVED_EOD",
-                    "exit_reason": f"Survived to {exit_t} ({row.get('State', '')})",
-                    "r_mult": round(r_mult, 3),
-                    "peak_r": round(peak_r, 3),
-                    "move_pct": round(move_pct, 2),
-                })
-
-    return trades
-
-
-def _dedupe_swing_trades(trades):
-    """Avoid double-counting the same multi-day swing anchor across consecutive backtest days."""
-    if not trades:
-        return trades
-    by_key = {}
-    order = []
-    for t in trades:
-        key = (t["symbol"], t["premium_dir"], t.get("anchor_date", t["date"]), t["anchor_time"], t["anchor_price"])
-        if key not in by_key:
-            order.append(key)
-            by_key[key] = t
-        else:
-            prev = by_key[key]
-            if prev["status"] != "CLOSED" and (t["status"] == "CLOSED" or t["date"] >= prev["date"]):
-                by_key[key] = t
-    return [by_key[k] for k in order]
-
-
-def _trade_ts_min(date_str, time_str):
-    """Convert YYYY-MM-DD + 'HH:MM' (or 'MM-DD HH:MM') to comparable integer minutes."""
+def _parse_hhmm_min(s: str, default_min: int = 600) -> int:
     try:
-        t_clean = str(time_str or "").replace("*", "").strip()
-        if " " in t_clean:
-            md_part, hm_part = t_clean.split()[:2]
-            yr = int(str(date_str)[:4])
-            m_, d_ = [int(x) for x in md_part.split("-")[:2]]
-            base_ord = datetime(yr, m_, d_).toordinal()
-        else:
-            hm_part = t_clean
-            base_ord = datetime.strptime(str(date_str)[:10], "%Y-%m-%d").toordinal()
-        h_, mi_ = [int(x) for x in hm_part.split(":")[:2]]
-        return base_ord * 1440 + h_ * 60 + mi_
+        h, m = str(s).strip().split(":")[:2]
+        return int(h) * 60 + int(m)
     except Exception:
-        return 0
+        return default_min
 
 
-def _dedupe_best_index_strikes(trades):
-    """Strictly causal best-strike filter for INDEX_OPTIONS / SWING_INDEX.
-    Prevents correlated ITM/ATM strikes of the same index + direction from multiplying trade counts:
-    when multiple strikes overlap in time for the same (index, direction), keeps only the single strike
-    whose entry |Delta| is closest to 0.55 (ATM / 1-step ITM), tie-broken by earliest entry time."""
-    if not trades or not s3.INDEX_OPTIONS_BEST_STRIKE_ONLY:
-        return trades
-    by_group = {}
-    for t in trades:
-        idx_key = s3._script_group_key({"Symbol": t["symbol"], "Sector": t["sector"]})
-        by_group.setdefault((idx_key, t["direction"]), []).append(t)
+def _slice_bars_causal(bars_1m, target_sess: str, cutoff_min: int):
+    """Strictly causal 1m bar slice: all prior sessions + current session up to cutoff_min."""
+    if not bars_1m:
+        return []
+    return [
+        b for b in bars_1m
+        if (b["sess"] < target_sess) or (b["sess"] == target_sess and int(b["min"]) <= cutoff_min)
+    ]
 
+
+def _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, target_sess: str, cutoff_min: int):
+    """Build strictly causal NIFTY 50 benchmark context up to (target_sess, cutoff_min)."""
+    if not nifty_b1m:
+        return {}
+    causal_nb = _slice_bars_causal(nifty_b1m, target_sess, cutoff_min)
+    return s7.build_nifty_benchmark_ctx(causal_nb, nifty_daily_ctx)
+
+
+def _bucket_exit_reason(status: str, exit_reason: str, t1_booked: bool = False, t2_booked: bool = False) -> str:
+    st = str(status or "").upper()
+    r = str(exit_reason or "").upper()
+    if st == "PENDING":
+        return "UNTRIGGERED"
+    if "TIME" in st or "TIME" in r or "STALL" in r:
+        return "TIME_STOP"
+    if "SL" in st or "STOP" in r:
+        if t2_booked:
+            return "T2+TRAIL_SL"
+        if t1_booked:
+            return "T1+BE/TRAIL_SL"
+        return "SL_HIT"
+    if "PROFIT" in st or "TARGET" in r:
+        return "PROFIT_TARGET"
+    if st in ("IN_TREND", "ACTIVE"):
+        if t2_booked:
+            return "EOD_T2_RUNNER"
+        if t1_booked:
+            return "EOD_T1_RUNNER"
+        return "SURVIVED_EOD"
+    return st[:24] or "OTHER"
+
+
+def simulate_buy_only_option_trade(
+    opt_bars_day,
+    *,
+    entry_min: int,
+    opt_entry_px: float,
+    opt_sl_px: float,
+    opt_t1_px: float,
+    opt_t2_px: float,
+    eod_min: int = 925,
+    exit_min_override: int = -1,
+    lot_size: int = 0,
+    lots: int = 1,
+    rt_friction_pct: float = 0.45,
+):
+    """
+    Strictly causal 3-stage (50% T1 / 30% T2 / 20% Runner) Buy-Only Option replay on actual 1m option bars.
+    Starts strictly from the causal entry_min candle through eod_min.
+    Returns dict with exact option entry/exit prices, net % return, net R-multiple, peak R, MAE R, and INR P&L.
+    """
+    if not opt_bars_day or entry_min < 0:
+        return None
+    post = [b for b in opt_bars_day if int(b["min"]) >= entry_min and int(b["min"]) <= eod_min]
+    if not post:
+        return None
+
+    ent_px = float(post[0]["c"])
+    if ent_px <= 0.0:
+        ent_px = float(opt_entry_px or 0.0)
+    if ent_px <= 0.0:
+        return None
+
+    # Scale SL / T1 / T2 offsets cleanly to the actual causal option entry fill price
+    base_ent = float(opt_entry_px or ent_px)
+    risk_pts = max(0.05, (base_ent - float(opt_sl_px or 0.0)) if (opt_sl_px and base_ent > opt_sl_px) else ent_px * 0.12)
+    t1_pts = max(0.05, (float(opt_t1_px or 0.0) - base_ent) if (opt_t1_px and opt_t1_px > base_ent) else risk_pts * 1.2)
+    t2_pts = max(t1_pts + 0.05, (float(opt_t2_px or 0.0) - base_ent) if (opt_t2_px and opt_t2_px > base_ent) else risk_pts * 2.0)
+
+    sl_lv = max(0.05, ent_px - risk_pts)
+    t1_lv = ent_px + t1_pts
+    t2_lv = ent_px + t2_pts
+    rt_cost = max(0.05, ent_px * (float(rt_friction_pct or 0.45) / 100.0))
+    net_risk = max(0.05, risk_pts + rt_cost)
+
+    rem = 1.0
+    realized_pts = 0.0
+    t1_hit = False
+    t2_hit = False
+    active_sl = sl_lv
+    peak_px = ent_px
+    trough_px = ent_px
+    exit_px = ent_px
+    exit_min = int(post[-1]["min"])
+    exit_reason = "EOD_CLOSE"
+    status = "ACTIVE"
+
+    for idx_b, b in enumerate(post):
+        bm = int(b["min"])
+        hi = float(b["h"])
+        lo = float(b["l"])
+        cl = float(b["c"])
+        if hi > peak_px:
+            peak_px = hi
+        if lo < trough_px:
+            trough_px = lo
+
+        # Skip entry bar itself for immediate SL/target fill (causal: fill happens at bar close)
+        if idx_b == 0:
+            continue
+
+        # Conservative intrabar sequencing: check protective SL before targets on the same bar
+        if lo <= active_sl:
+            realized_pts += rem * (active_sl - ent_px)
+            rem = 0.0
+            exit_px = active_sl
+            exit_min = bm
+            exit_reason = "T2_TRAIL_SL" if t2_hit else ("T1_BE_SL" if t1_hit else "OPT_SL_HIT")
+            status = "PROFIT_EXIT" if (realized_pts - rt_cost) > 0.0 else "SL_HIT"
+            break
+
+        if (not t1_hit) and hi >= t1_lv:
+            t1_hit = True
+            realized_pts += 0.50 * (t1_lv - ent_px)
+            rem -= 0.50
+            active_sl = max(active_sl, ent_px)  # Move SL to breakeven after T1
+            status = "IN_TREND"
+
+        if (not t2_hit) and hi >= t2_lv:
+            t2_hit = True
+            realized_pts += 0.30 * (t2_lv - ent_px)
+            rem -= 0.30
+            active_sl = max(active_sl, t1_lv)  # Lock T1 floor on final 20% runner
+            status = "IN_TREND"
+
+        # If underlying engine triggered a structural/time-stop exit at exit_min_override, close remaining qty causally
+        if exit_min_override > 0 and bm >= exit_min_override and rem > 0.0:
+            realized_pts += rem * (cl - ent_px)
+            rem = 0.0
+            exit_px = cl
+            exit_min = bm
+            exit_reason = "UNDERLYING_EXIT"
+            status = "PROFIT_EXIT" if (realized_pts - rt_cost) > 0.0 else "TIME_STOP"
+            break
+
+    if rem > 0.0:
+        last_c = float(post[-1]["c"])
+        realized_pts += rem * (last_c - ent_px)
+        exit_px = last_c
+        exit_min = int(post[-1]["min"])
+        exit_reason = "EOD_T2_RUNNER" if t2_hit else ("EOD_T1_RUNNER" if t1_hit else "EOD_CLOSE")
+        status = "IN_TREND" if t1_hit else "ACTIVE"
+
+    net_pts = realized_pts - rt_cost
+    opt_net_r = round(net_pts / net_risk, 3)
+    opt_ret_pct = round((net_pts / max(ent_px, s7.EPS)) * 100.0, 2)
+    opt_peak_r = round(max(0.0, peak_px - ent_px) / net_risk, 3)
+    opt_mae_r = round(max(0.0, ent_px - trough_px) / net_risk, 3)
+    qty = max(1, int(lot_size or 0) * max(1, int(lots or 1))) if int(lot_size or 0) > 0 else 0
+    opt_pnl_inr = round(net_pts * qty, 0) if qty > 0 else 0.0
+
+    return {
+        "opt_entry_px": round(ent_px, 2),
+        "opt_exit_px": round(exit_px, 2),
+        "opt_exit_time": s7._fmt_min(exit_min),
+        "opt_net_pts": round(net_pts, 2),
+        "opt_ret_pct": opt_ret_pct,
+        "opt_net_r": opt_net_r,
+        "opt_peak_r": opt_peak_r,
+        "opt_mae_r": opt_mae_r,
+        "opt_t1_hit": t1_hit,
+        "opt_t2_hit": t2_hit,
+        "opt_status": status,
+        "opt_exit_reason": exit_reason,
+        "opt_pnl_inr": opt_pnl_inr,
+    }
+
+
+def _dedupe_best_index_strikes_scan(rows, top_k: int = 5):
+    """
+    Strictly causal best-strike filter at scan_time for INDEX_OPTIONS:
+    Rows are already ordered by System 7 v3 Empirical Cascade + Buy-Only Intraday Positive Priority.
+    Keeps only the single #1 ranked strike per (underlying_symbol, opt_type).
+    """
+    seen = set()
     kept = []
-    for _, grp in by_group.items():
-        # Sort causally: earliest entry first, then entry |Delta| closest to 0.55
-        grp_sorted = sorted(
-            grp,
-            key=lambda t: (
-                _trade_ts_min(t.get("anchor_date", t["date"]), t["anchor_time"]),
-                abs(float(t.get("anchor_delta", 0.55) or 0.55) - 0.55),
-                t["symbol"],
-            ),
-        )
-        selected = []
-        for t in grp_sorted:
-            t_start = _trade_ts_min(t.get("anchor_date", t["date"]), t["anchor_time"])
-            t_end = _trade_ts_min(t["date"], t["exit_time"])
-            if t_end < t_start:
-                t_end = t_start
-            # Check if an already-selected strike for this (index, direction) is still open at t_start
-            overlaps = False
-            for prev_start, prev_end, prev_t in selected:
-                if t_start <= prev_end:
-                    # If triggered on the exact same bar, prefer the strike closer to |Delta|=0.55
-                    if t_start == prev_start and abs(float(t.get("anchor_delta", 0.55) or 0.55) - 0.55) < abs(float(prev_t.get("anchor_delta", 0.55) or 0.55) - 0.55):
-                        selected.remove((prev_start, prev_end, prev_t))
-                        selected.append((t_start, t_end, t))
-                    overlaps = True
-                    break
-            if not overlaps:
-                selected.append((t_start, t_end, t))
-        kept.extend(t for _, _, t in selected)
-
-    kept.sort(key=lambda t: (t["date"], t.get("anchor_date", t["date"]), t["anchor_time"], t["symbol"]))
+    for r in rows:
+        key = (str(r.get("underlying_symbol") or ""), str(r.get("opt_type") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(r)
+        if len(kept) >= top_k:
+            break
     return kept
 
 
-def compute_stats(trades, win_r=0.10):
+def _select_picks_from_dual(dual_dict, list_filter: str, top_k: int):
+    lf = str(list_filter or "list1").strip().lower()
+    if lf == "both":
+        picks = list(dual_dict.get("both_rows") or [])
+    elif lf == "list2":
+        picks = list(dual_dict.get("by_score") or [])
+    elif lf == "combined":
+        picks = list(dual_dict.get("combined_unique") or [])
+    else:
+        picks = list(dual_dict.get("by_pillars") or [])
+    return picks[:top_k]
+
+
+def _extract_lots_from_qty_label(qty_label: str) -> int:
+    m = re.search(r"(\d+)\s+Lot", str(qty_label or ""))
+    return int(m.group(1)) if m else 1
+
+
+def compute_stats(trades, win_r: float = 0.10):
     n = len(trades)
     if n == 0:
         return {
             "count": 0, "wins": 0, "losses": 0, "scratches": 0,
             "win_rate": 0.0, "net_r": 0.0, "avg_r": 0.0, "avg_peak_r": 0.0,
-            "profit_factor": 0.0, "max_win_r": 0.0, "max_loss_r": 0.0,
+            "avg_mae_r": 0.0, "profit_factor": 0.0, "max_dd_r": 0.0,
+            "max_win_r": 0.0, "max_loss_r": 0.0,
+            "opt_count": 0, "opt_avg_ret_pct": 0.0, "opt_net_pnl_inr": 0.0,
         }
     rs = [float(t["r_mult"]) for t in trades]
     peaks = [float(t["peak_r"]) for t in trades]
+    maes = [float(t.get("mae_r") or 0.0) for t in trades]
     wins = [r for r in rs if r >= win_r - 1e-9]
     losses = [r for r in rs if r < 0.0]
     scratches = [r for r in rs if 0.0 <= r < win_r - 1e-9]
-    gross_win = sum(r for r in rs if r > 0)
+    gross_win = sum(r for r in rs if r > 0.0)
     gross_loss = abs(sum(losses))
-    pf = (gross_win / gross_loss) if gross_loss > 1e-9 else (99.99 if gross_win > 0 else 0.0)
+    pf = (gross_win / gross_loss) if gross_loss > 1e-9 else (99.99 if gross_win > 0.0 else 0.0)
+
+    # Max drawdown in R on chronological equity curve
+    eq = 0.0
+    eq_peak = 0.0
+    max_dd = 0.0
+    for r in rs:
+        eq += r
+        if eq > eq_peak:
+            eq_peak = eq
+        dd = eq_peak - eq
+        if dd > max_dd:
+            max_dd = dd
+
+    opt_trades = [t for t in trades if t.get("opt_sim") == "REAL_OPT_1M"]
+    opt_avg_ret = (sum(float(t.get("opt_ret_pct") or 0.0) for t in opt_trades) / len(opt_trades)) if opt_trades else 0.0
+    opt_net_inr = sum(float(t.get("opt_pnl_inr") or 0.0) for t in opt_trades) if opt_trades else 0.0
+
     return {
         "count": n,
         "wins": len(wins),
@@ -300,259 +312,893 @@ def compute_stats(trades, win_r=0.10):
         "net_r": sum(rs),
         "avg_r": sum(rs) / n,
         "avg_peak_r": sum(peaks) / n,
+        "avg_mae_r": sum(maes) / n,
         "profit_factor": pf,
+        "max_dd_r": max_dd,
         "max_win_r": max(rs),
         "max_loss_r": min(rs),
+        "opt_count": len(opt_trades),
+        "opt_avg_ret_pct": opt_avg_ret,
+        "opt_net_pnl_inr": opt_net_inr,
     }
 
 
-def _print_stats_table(title, grouped_items, win_r):
+def _print_stats_table(title: str, grouped_items, win_r: float):
+    non_empty = [(lbl, sub) for lbl, sub in grouped_items if sub]
+    if not non_empty:
+        return
     print(f"\n=== {title} ===")
-    hdr = f"{'Segment':<22} {'Trades':>6} {'Wins':>5} {'Loss':>5} {'Scr':>4} {'Win%':>7} {'Net R':>8} {'Avg R':>7} {'AvgPkR':>7} {'PF':>6}"
+    hdr = (
+        f"{'Segment':<24} {'Trades':>6} {'Wins':>5} {'Loss':>5} {'Scr':>4} "
+        f"{'Win%':>7} {'Net R':>8} {'Avg R':>7} {'Pk R':>6} {'MAE':>6} {'PF':>6}"
+    )
     print(hdr)
     print("-" * len(hdr))
-    for label, subset in grouped_items:
+    for label, subset in non_empty:
         st = compute_stats(subset, win_r=win_r)
-        if st["count"] == 0:
-            continue
         print(
-            f"{label:<22} {st['count']:>6} {st['wins']:>5} {st['losses']:>5} {st['scratches']:>4} "
-            f"{st['win_rate']:>6.1f}% {st['net_r']:>+8.2f} {st['avg_r']:>+7.2f} {st['avg_peak_r']:>+7.2f} {st['profit_factor']:>6.2f}"
+            f"{str(label)[:24]:<24} {st['count']:>6} {st['wins']:>5} {st['losses']:>5} {st['scratches']:>4} "
+            f"{st['win_rate']:>6.1f}% {st['net_r']:>+8.2f} {st['avg_r']:>+7.2f} "
+            f"{st['avg_peak_r']:>+6.2f} {st['avg_mae_r']:>6.2f} {st['profit_factor']:>6.2f}"
         )
 
 
-def print_backtest_report(trades, mode, start_dt, end_dt, trading_days, win_r):
-    overall = compute_stats(trades, win_r=win_r)
-    swing = s3._is_swing_mode(mode)
-    dbb_p = int(s3.SWING_DELTA_BB_PERIOD if swing else s3.DELTA_BB_PERIOD)
-    dbb_s = float(s3.SWING_DELTA_BB_STD_MULT if swing else s3.DELTA_BB_STD_MULT)
-    swing_txt = (
-        f" | Carryover: {int(s3.SWING_LOOKBACK_SESSIONS)}d (Fresh <= {int(s3.SWING_FRESH_SESSIONS)}d), "
-        f"Delta Trail: {float(s3.SWING_DELTA_TRAIL_ATR_MULT):g}x"
-        if swing else " | Same-Day Intraday (No Overnight)"
-    )
-    strike_txt = " | Best-Strike-Only" if (s3._is_index_option_mode(mode) and s3.INDEX_OPTIONS_BEST_STRIKE_ONLY) else ""
-    print("\n" + "=" * 92)
-    print(f"SYSTEM 3.0 HISTORICAL BACKTEST REPORT [{mode}] | {start_dt} to {end_dt} ({len(trading_days)} trading days)")
+def print_backtest_report(trades, untriggered_cnt: int, args, start_dt, end_dt, trading_days, day_regimes):
+    overall = compute_stats(trades, win_r=args.win_r)
+    uoa_txt = "UOA ON" if (args.mode == "STOCK_FNO" and args.uoa_filter) else "UOA OFF"
+    pos_txt = "Buy-Only +ve Gate ON" if (args.mode != "CASH_EQUITY" and args.only_intraday_pos) else "Buy-Only +ve Gate OFF"
+    stk_txt = " | Best-Strike-Only" if (args.mode == "INDEX_OPTIONS" and args.best_strike_only) else ""
+    print("\n" + "=" * 102)
     print(
-        f"Win Threshold: R >= {win_r:+.2f}R | Candle: {int(s3.CANDLE_TF_MIN)}m | "
-        f"ATR: {s3.ATR_BASIS_TF} | Expiry: {s3.EXPIRY_SELECTION} | "
-        f"Delta-BB: {dbb_p}b/+{dbb_s:g}s | Vol-BB: {int(s3.VOL_BB_PERIOD)}b/+{float(s3.VOL_BB_STD_MULT):g}s{swing_txt}{strike_txt}"
+        f"SYSTEM 7 v3 HISTORICAL BACKTEST REPORT [{args.mode} | {args.strategy.upper()}] | "
+        f"{start_dt} to {end_dt} ({len(trading_days)} trading days)"
     )
-    print("=" * 92)
+    print(
+        f"Causal Scan: {args.scan_time} IST -> EOD: {args.eod_time} IST | List: {args.list_filter.upper()} (Top {args.top_n}) | "
+        f"Win >= {args.win_r:+.2f}R | ORB: {args.orb_min}m | Expiry: {args.expiry} | {uoa_txt} | {pos_txt}{stk_txt}"
+    )
+    print(f"Cascade Order: {s7.PILLAR_CASCADE_LABEL}")
+    print("=" * 102)
+
     if overall["count"] == 0:
-        print("No qualifying trades found across the selected date range.")
+        print(f"No executed qualifying trades found across the selected date range (Untriggered watchlist: {untriggered_cnt}).")
         return
 
     print(
-        f"Total Trades: {overall['count']} | Wins: {overall['wins']} | Losses: {overall['losses']} | Scratches: {overall['scratches']}\n"
-        f"Win Rate:     {overall['win_rate']:.2f}% | Net R: {overall['net_r']:+.2f}R | Avg R: {overall['avg_r']:+.2f}R | "
-        f"Avg Peak R: {overall['avg_peak_r']:+.2f}R | Profit Factor: {overall['profit_factor']:.2f}\n"
-        f"Best Trade:   {overall['max_win_r']:+.2f}R | Worst Trade: {overall['max_loss_r']:+.2f}R"
+        f"Executed Trades: {overall['count']} (Untriggered Watchlist: {untriggered_cnt}) | "
+        f"Wins: {overall['wins']} | Losses: {overall['losses']} | Scratches: {overall['scratches']}\n"
+        f"Win Rate:        {overall['win_rate']:.2f}% | Net R: {overall['net_r']:+.2f}R | "
+        f"Avg R: {overall['avg_r']:+.2f}R | Profit Factor: {overall['profit_factor']:.2f} | Max DD: -{overall['max_dd_r']:.2f}R\n"
+        f"Avg Peak R:      {overall['avg_peak_r']:+.2f}R | Avg MAE R: {overall['avg_mae_r']:.2f}R | "
+        f"Best Trade: {overall['max_win_r']:+.2f}R | Worst Trade: {overall['max_loss_r']:+.2f}R"
     )
+    if overall["opt_count"] > 0:
+        print(
+            f"Real Option 1m:  {overall['opt_count']}/{overall['count']} trades replayed on actual option candles | "
+            f"Avg Opt Return: {overall['opt_avg_ret_pct']:+.2f}% | Total Est. P&L: Rs.{overall['opt_net_pnl_inr']:+,.0f}"
+        )
 
     _print_stats_table(
-        "BREAKDOWN BY POPUP TYPE",
+        "BREAKDOWN BY DUAL TOP-5 QUALIFICATION",
         [
-            ("1ST-TIME", [t for t in trades if t["popup_type"] == "1ST-TIME"]),
-            ("RE-ANCHOR+", [t for t in trades if t["popup_type"] == "RE-ANCHOR+"]),
-            ("RE-ANCHOR*", [t for t in trades if t["popup_type"] == "RE-ANCHOR*"]),
+            ("★ BOTH LISTS", [t for t in trades if t["in_both_lists"]]),
+            ("LIST 1 ONLY (Cascade)", [t for t in trades if t["in_list1"] and not t["in_both_lists"]]),
+            ("LIST 2 ONLY (Score)", [t for t in trades if t["in_list2"] and not t["in_both_lists"]]),
         ],
-        win_r,
+        args.win_r,
     )
 
     _print_stats_table(
-        "BREAKDOWN BY DIRECTION & INSTRUMENT TYPE",
+        "BREAKDOWN BY 10-PILLAR SCORE TIER",
         [
-            ("BULL", [t for t in trades if t["direction"] == "BULL"]),
-            ("BEAR", [t for t in trades if t["direction"] == "BEAR"]),
+            ("10/10 ELITE", [t for t in trades if int(t["pillars_good"]) >= 10]),
+            ("9/10 STRONG", [t for t in trades if int(t["pillars_good"]) == 9]),
+            ("8/10 SOLID", [t for t in trades if int(t["pillars_good"]) == 8]),
+            ("<=7/10 WATCH", [t for t in trades if int(t["pillars_good"]) <= 7]),
+        ],
+        args.win_r,
+    )
+
+    if args.mode != "CASH_EQUITY":
+        _print_stats_table(
+            "BREAKDOWN BY BUY-ONLY INTRADAY FILTER",
+            [
+                ("INTRADAY +VE BUY", [t for t in trades if t["buy_only_pos_ok"]]),
+                ("DEEP-ITM IV SHIELD", [t for t in trades if t["stepped_iv_shield"]]),
+                ("SKIP/LOW INTRADAY", [t for t in trades if not t["buy_only_pos_ok"]]),
+                ("SL STAYS ITM", [t for t in trades if t["sl_stays_itm"]]),
+                ("SL GOES OTM", [t for t in trades if not t["sl_stays_itm"]]),
+            ],
+            args.win_r,
+        )
+
+    playbooks = sorted({t["playbook"] for t in trades if t.get("playbook")})
+    _print_stats_table(
+        "BREAKDOWN BY PLAYBOOK",
+        [(pb, [t for t in trades if t["playbook"] == pb]) for pb in playbooks],
+        args.win_r,
+    )
+
+    _print_stats_table(
+        "BREAKDOWN BY DIRECTION & INSTRUMENT",
+        [
+            ("LONG (BUY CE)", [t for t in trades if t["side"] == "LONG"]),
+            ("SHORT (BUY PE)", [t for t in trades if t["side"] == "SHORT"]),
             ("CE Options", [t for t in trades if t["opt_type"] == "CE"]),
             ("PE Options", [t for t in trades if t["opt_type"] == "PE"]),
             ("Cash Equity", [t for t in trades if t["opt_type"] == "EQ"]),
         ],
-        win_r,
+        args.win_r,
     )
 
     buckets = sorted({t["exit_bucket"] for t in trades})
     _print_stats_table(
         "BREAKDOWN BY EXIT REASON",
         [(b, [t for t in trades if t["exit_bucket"] == b]) for b in buckets],
-        win_r,
+        args.win_r,
     )
 
     dates = sorted({t["date"] for t in trades})
     _print_stats_table(
         "DAY-BY-DAY SUMMARY",
-        [(d, [t for t in trades if t["date"] == d]) for d in dates],
-        win_r,
+        [(f"{d} ({day_regimes.get(d, '')[:10]})", [t for t in trades if t["date"] == d]) for d in dates],
+        args.win_r,
     )
 
 
-def save_trades_csv(trades, csv_path):
+def save_trades_csv(trades, csv_path: str):
     if not csv_path:
         return
     fieldnames = [
-        "date", "anchor_date", "symbol", "sector", "opt_type", "direction", "premium_dir",
-        "attempt", "popup_type", "anchor_time", "anchor_price", "anchor_delta", "exit_time",
-        "exit_price", "status", "exit_bucket", "exit_reason", "r_mult", "peak_r", "move_pct"
+        "date", "scan_time", "mode", "symbol", "sector", "side", "action", "playbook",
+        "regime", "pillars_good", "pillar_total_50", "in_both_lists", "in_list1", "in_list2",
+        "rvol", "contract", "opt_type", "moneyness", "est_delta", "dte",
+        "intrinsic_pct", "sl_stays_itm", "buy_only_pos_ok", "stepped_iv_shield",
+        "bsm_proj_t1_pct", "bsm_proj_rr", "bsm_drag_pct", "pure_alpha_pct", "uoa_verdict",
+        "entry_time", "entry_px", "exit_time", "exit_px", "status", "exit_bucket", "exit_reason",
+        "r_mult", "underlying_r", "peak_r", "mae_r", "move_pct",
+        "opt_sim", "opt_entry_px", "opt_exit_px", "opt_ret_pct", "opt_net_r", "opt_pnl_inr",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(trades)
-    print(f"\nSaved {len(trades)} trades to: {csv_path}")
+    print(f"\nSaved {len(trades)} executed trades to: {csv_path}")
+
+
+def _build_trade_record(
+    sess: str,
+    scan_row: dict,
+    eod_row: dict,
+    *,
+    args,
+    regime_bias: str,
+    in_both: bool,
+    in_l1: bool,
+    in_l2: bool,
+    opt_sim_res=None,
+):
+    """Combine causal scan-time selection metadata with EOD forward outcome into one normalized trade dict."""
+    si = scan_row.get("strike_info") or {}
+    po = si.get("payoff_opt") if isinstance(si.get("payoff_opt"), dict) else {}
+    pa = si.get("pure_alpha") if isinstance(si.get("pure_alpha"), dict) else {}
+    uoa = scan_row.get("uoa_ctx") if isinstance(scan_row.get("uoa_ctx"), dict) else {}
+
+    # Underlying outcome from EOD evaluation
+    eod_status = str(eod_row.get("status") or "PENDING")
+    if eod_status == "PENDING" and not eod_row.get("entry_time"):
+        return None  # Never triggered by EOD
+
+    risk_pct_u = max(float(eod_row.get("risk_pct") or 0.5), 0.10)
+    fric_r = float(args.friction_pct or s7.DEFAULT_FRICTION_PCT) / risk_pct_u
+    raw_u_r = float(
+        eod_row.get("realized_r")
+        if eod_status in ("PROFIT_EXIT", "TIME_STOP", "SL_HIT")
+        else eod_row.get("move_r", 0.0)
+    )
+    u_net_r = round(raw_u_r - fric_r, 3)
+
+    is_opt_mode = (args.mode != "CASH_EQUITY")
+    opt_type = str(si.get("opt_type") or ("CE" if scan_row.get("side") == "LONG" else "PE")) if is_opt_mode else "EQ"
+
+    if isinstance(opt_sim_res, dict):
+        primary_r = float(opt_sim_res["opt_net_r"])
+        peak_r = float(opt_sim_res["opt_peak_r"])
+        mae_r = float(opt_sim_res["opt_mae_r"])
+        move_pct = float(opt_sim_res["opt_ret_pct"])
+        final_status = str(opt_sim_res["opt_status"])
+        final_exit_t = str(opt_sim_res["opt_exit_time"])
+        final_exit_px = float(opt_sim_res["opt_exit_px"])
+        final_reason = str(opt_sim_res["opt_exit_reason"])
+        exit_bkt = _bucket_exit_reason(
+            final_status, final_reason,
+            t1_booked=bool(opt_sim_res.get("opt_t1_hit")),
+            t2_booked=bool(opt_sim_res.get("opt_t2_hit")),
+        )
+        opt_sim_lbl = "REAL_OPT_1M"
+    else:
+        primary_r = u_net_r
+        peak_r = round(float(eod_row.get("mfe_r") or eod_row.get("peak_r") or 0.0), 3)
+        mae_r = round(float(eod_row.get("mae_r") or 0.0), 3)
+        move_pct = round(float(eod_row.get("move_pct") or 0.0), 2)
+        final_status = eod_status
+        final_exit_t = str(eod_row.get("exit_time") or args.eod_time)
+        final_exit_px = round(float(eod_row.get("exit_px") or eod_row.get("ltp") or 0.0), 2)
+        final_reason = str(eod_row.get("exit_reason") or f"EOD {args.eod_time}")
+        exit_bkt = _bucket_exit_reason(
+            eod_status, final_reason,
+            t1_booked=bool(eod_row.get("t1_booked")),
+            t2_booked=bool(eod_row.get("t2_booked")),
+        )
+        opt_sim_lbl = "UNDERLYING"
+
+    return {
+        "date": sess,
+        "scan_time": args.scan_time,
+        "mode": args.mode,
+        "symbol": str(scan_row.get("symbol") or ""),
+        "sector": str(scan_row.get("sector") or ""),
+        "side": str(scan_row.get("side") or ""),
+        "action": str(scan_row.get("action_label") or ""),
+        "playbook": str(scan_row.get("playbook") or ""),
+        "regime": str(regime_bias or ""),
+        "pillars_good": int(scan_row.get("pillars_good_10") or scan_row.get("pillars_good_9") or 0),
+        "pillar_total_50": int(scan_row.get("pillar_total_50") or scan_row.get("pillar_total_45") or 0),
+        "in_both_lists": bool(in_both),
+        "in_list1": bool(in_l1),
+        "in_list2": bool(in_l2),
+        "rvol": round(float(scan_row.get("rvol") or 0.0), 2),
+        "contract": str(si.get("contract") or "CASH"),
+        "opt_type": opt_type,
+        "moneyness": str(si.get("moneyness") or ""),
+        "est_delta": round(float(si.get("est_delta") or 0.0), 2),
+        "dte": int(si.get("dte") or 0),
+        "intrinsic_pct": round(float(si.get("intrinsic_pct") or 0.0), 1),
+        "sl_stays_itm": bool(si.get("sl_stays_itm") is True),
+        "buy_only_pos_ok": bool(po.get("intraday_positive_ok")) if po.get("ready") else (args.mode == "CASH_EQUITY"),
+        "stepped_iv_shield": bool(si.get("stepped_for_intraday_pos")),
+        "bsm_proj_t1_pct": round(float(po.get("naked_roc_t1_pct") or 0.0), 1) if po.get("ready") else 0.0,
+        "bsm_proj_rr": round(float(po.get("naked_rr_t1") or 0.0), 2) if po.get("ready") else 0.0,
+        "bsm_drag_pct": round(float(po.get("theta_iv_drag_pct") or 0.0), 1) if po.get("ready") else 0.0,
+        "pure_alpha_pct": round(float(pa.get("opt_alpha_pct") or 0.0), 1) if pa.get("has_live_alpha") else 0.0,
+        "uoa_verdict": str(uoa.get("verdict") or ""),
+        "entry_time": str(eod_row.get("entry_time") or scan_row.get("entry_time") or ""),
+        "entry_px": round(float(eod_row.get("entry_px") or scan_row.get("entry_px") or 0.0), 2),
+        "exit_time": final_exit_t,
+        "exit_px": final_exit_px,
+        "status": final_status,
+        "exit_bucket": exit_bkt,
+        "exit_reason": final_reason,
+        "r_mult": round(primary_r, 3),
+        "underlying_r": u_net_r,
+        "peak_r": round(peak_r, 3),
+        "mae_r": round(mae_r, 3),
+        "move_pct": round(move_pct, 2),
+        "opt_sim": opt_sim_lbl,
+        "opt_entry_px": round(float(opt_sim_res["opt_entry_px"]), 2) if opt_sim_res else 0.0,
+        "opt_exit_px": round(float(opt_sim_res["opt_exit_px"]), 2) if opt_sim_res else 0.0,
+        "opt_ret_pct": round(float(opt_sim_res["opt_ret_pct"]), 2) if opt_sim_res else 0.0,
+        "opt_net_r": round(float(opt_sim_res["opt_net_r"]), 3) if opt_sim_res else 0.0,
+        "opt_pnl_inr": round(float(opt_sim_res["opt_pnl_inr"]), 0) if opt_sim_res else 0.0,
+    }
 
 
 def run_backtest(args):
-    if not s3.get_upstox_token():
-        print(f"[!] Missing {s3.ENV_UPSTOX_TOKEN} / {s3.ENV_FALLBACK_TOKEN} environment variable.")
+    if not s7.get_upstox_token():
+        print(f"[!] Missing {s7.ENV_UPSTOX_TOKEN} / {s7.ENV_FALLBACK_TOKEN} environment variable.")
         return 1
 
-    # Never send emails during a backtest
-    s3.SEND_DASHBOARD_EMAIL = False
-    s3.SEND_STILL_HOLDING_EMAIL = False
-    s3.SAVE_LOCAL_HTML_FILE = False
+    now_d = datetime.now(s7.IST).date()
+    end_dt = _parse_date(args.end_date) if args.end_date else now_d
+    start_dt = _parse_date(args.start_date) if args.start_date else (end_dt - timedelta(days=max(1, args.days)))
+    scan_min = _parse_hhmm_min(args.scan_time, 600)
+    eod_min = _parse_hhmm_min(args.eod_time, 930)
+    if eod_min < scan_min:
+        eod_min = scan_min
 
-    # Record explicit CLI overrides before applying mode profile
-    s3._CLI_OVERRIDES.clear()
-    if args.expiry is not None and str(args.expiry).strip() != "":
-        s3.EXPIRY_SELECTION = str(args.expiry).strip().upper()
-    if args.best_strike_only is not None:
-        s3.INDEX_OPTIONS_BEST_STRIKE_ONLY = args.best_strike_only
-    if args.strikes_up is not None:
-        s3.STRIKES_ABOVE_ATM = args.strikes_up
-        s3.STOCK_OPT_STRIKES_ABOVE_ATM = args.strikes_up
-        s3._CLI_OVERRIDES.add("strikes_up")
-    if args.strikes_down is not None:
-        s3.STRIKES_BELOW_ATM = args.strikes_down
-        s3.STOCK_OPT_STRIKES_BELOW_ATM = args.strikes_down
-        s3._CLI_OVERRIDES.add("strikes_down")
-    if args.atr_tf is not None:
-        s3.ATR_BASIS_TF = args.atr_tf
-        s3._CLI_OVERRIDES.add("atr_tf")
-    if args.candle_tf is not None:
-        s3.CANDLE_TF_MIN = max(1, int(args.candle_tf))
-        s3._CLI_OVERRIDES.add("candle_tf")
-
-    s3._RUN_MODE = args.mode
-    s3._apply_mode_profile(args.mode)
-
-    today = s3.now_ist().date()
-    end_dt = _parse_date(args.end_date) if args.end_date else today
-    start_dt = _parse_date(args.start_date) if args.start_date else (end_dt - timedelta(days=7))
-    eod_t = _parse_hhmm(args.eod_time)
-    needles = [args.track] if args.track else []
+    min_p_score = int(args.min_pillar_score)
+    top_k = max(1, int(args.top_n))
+    uoa_lookback = max(5, int(args.uoa_lookback))
+    use_uoa = bool(args.uoa_filter) and (args.mode == "STOCK_FNO")
+    eff_min_rvol = (
+        float(args.min_rvol)
+        if args.min_rvol is not None
+        else (s7.DEFAULT_SIP_MIN_RVOL if use_uoa else s7.DEFAULT_MIN_RVOL)
+    )
+    eff_max_gap_atr = (
+        s7.DEFAULT_BREAKAWAY_MAX_GAP_ATR
+        if (args.mode == "STOCK_FNO" and args.strategy != "classic")
+        else s7.DEFAULT_MAX_GAP_ATR
+    )
+    profs = s7.CLASSIC_SL_PROFILES if args.strategy == "classic" else s7.SL_PROFILES
+    ex_style = args.exit_style or profs[args.mode]["default_exit"]
+    audit_start_min = _parse_hhmm_min(s7.DEFAULT_AUDIT_START, s7.SESSION_OPEN_MIN + 30)
+    expiry_choice = str(args.expiry or s7.DEFAULT_EXPIRY_CHOICE).strip()
+    strike_steps = max(1, min(s7.DEFAULT_INDEX_STRIKE_WINDOW, int(args.strike_steps)))
 
     t0 = time.time()
-    all_trades = []
-    traded_days = []
-
-    for day in _iter_weekdays(start_dt, end_dt):
-        if day > today:
-            continue
-        if not s3._session_traded(day, today):
-            print(f"Skipping {day} (market holiday / no data)")
-            continue
-        if s3.STATS.auth_failed:
-            print("[!] Upstox authentication failed (HTTP 401).")
-            return 1
-
-        traded_days.append(day)
-        cutoff_dt = datetime.combine(day, eod_t)
-        use_intraday = (day == today)
-        print(f"\n[{day}] Running {args.mode} backtest up to {cutoff_dt:%H:%M} ...")
-
-        universe_raw = s3.get_dynamic_universe(args.mode, cutoff_dt, use_intraday, needles=needles)
-        if not universe_raw:
-            print(f"   No universe instruments found for {day}.")
-            continue
-
-        if s3._is_option_mode(args.mode):
-            candidates = universe_raw
-            if s3._is_index_option_mode(args.mode):
-                for u_idx in s3.INDEX_CONFIG:
-                    s3._get_cached_spot_1m(u_idx, day, s3.MIN1_HISTORY_DAYS, use_intraday)
-            elif s3._is_stock_option_mode(args.mode) and candidates:
-                u_pairs = sorted({
-                    (it.get("underlying"), it.get("underlying_key"))
-                    for it in candidates
-                    if it.get("underlying") and it.get("underlying_key")
-                })
-                if u_pairs:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=s3.WORKERS) as ex_sp:
-                        list(ex_sp.map(
-                            lambda p_: s3._get_cached_spot_1m(p_[0], day, s3.MIN1_HISTORY_DAYS, use_intraday, spot_key=p_[1]),
-                            u_pairs
-                        ))
+    univ = s7.load_nse_universe(ref_date=end_dt)
+    targets = list(univ["indices"] if args.mode == "INDEX_OPTIONS" else univ["stocks"])
+    if args.track:
+        want = {x.strip().upper() for x in re.split(r"[,;]+", args.track) if x.strip()}
+        filtered = [t for t in targets if str(t.get("symbol") or "").upper() in want]
+        if filtered:
+            targets = filtered
         else:
-            prog = s3.Progress(f"prefilter {day}", len(universe_raw))
-            lookback_cal_days = s3.BACKTRACE_DAYS * s3.PREFILTER_LOOKBACK_MULT + s3.PREFILTER_LOOKBACK_PAD_DAYS
-            with concurrent.futures.ThreadPoolExecutor(max_workers=s3.WORKERS) as ex:
-                candidates = [
-                    r for r in ex.map(
-                        s3._history_worker_daily,
-                        [(it, day - timedelta(days=lookback_cal_days), day, prog) for it in universe_raw]
-                    ) if r is not None
-                ]
-            prog.done()
+            print(f"[!] --track '{args.track}' matched 0 instruments in {args.mode} universe.")
+            return 1
+    if args.max_stocks > 0:
+        targets = targets[:args.max_stocks]
 
-        if not candidates:
-            print(f"   No candidates after prefilter for {day}.")
-            continue
+    fetch_from = start_dt - timedelta(days=max(24, int(uoa_lookback * 2.0)))
+    inc_intra = (end_dt >= now_d)
+    print(
+        f"[System 7 v3 Backtest | {args.mode} | {args.strategy.upper()}] "
+        f"Loading 1m + Daily history for {len(targets)} symbols + NIFTY 50 ({start_dt} .. {end_dt})...",
+        flush=True,
+    )
 
-        checkpoints = [cutoff_dt]
-        prog = s3.Progress(f"eval {day}", len(candidates))
-        work_units = s3._build_work_units(candidates)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=s3.WORKERS) as ex:
-            unit_results = list(ex.map(
-                s3.process_work_unit,
-                [(unit, checkpoints, [], use_intraday, s3.MIN1_HISTORY_DAYS, args.mode, prog) for unit in work_units]
-            ))
-        prog.done()
+    # 1. Fetch NIFTY 50 benchmark once for the entire range
+    nifty_b1m = []
+    nifty_daily_ctx = None
+    try:
+        nifty_b1m = s7.fetch_upstox_candles(
+            s7.FNO_INDEX_NAMES["NIFTY"], "1minute", fetch_from, end_dt, include_intraday=inc_intra
+        ) or []
+        ndaily = s7.fetch_upstox_candles(
+            s7.FNO_INDEX_NAMES["NIFTY"], "day", fetch_from - timedelta(days=45), end_dt, include_intraday=False
+        ) or []
+        nifty_daily_ctx = s7.compute_daily_atr_by_session(ndaily) if ndaily else None
+    except Exception:
+        nifty_b1m = []
+
+    # 2. Fetch all target underlying bundles once in parallel
+    bundles = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(targets)))) as ex:
+        futs = [ex.submit(s7._fetch_symbol_bundle, t, fetch_from, end_dt, inc_intra, None) for t in targets]
+        for f in concurrent.futures.as_completed(futs):
+            try:
+                res = f.result()
+                if res:
+                    bundles[res[0]] = res
+            except Exception:
+                continue
+
+    if not bundles:
+        print("[!] No historical candle bundles fetched. Check UPSTOX_ACCESS_TOKEN or date range.")
+        return 1
+
+    # For INDEX_OPTIONS market regime breadth, preload a lightweight breadth basket once
+    breadth_bundles = {}
+    if args.mode == "INDEX_OPTIONS" and univ.get("stocks"):
+        b_sample = list(univ["stocks"][:24])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, 12)) as ex_b:
+            futs_b = [ex_b.submit(s7._fetch_symbol_bundle, t, fetch_from, end_dt, inc_intra, None) for t in b_sample]
+            for fb in concurrent.futures.as_completed(futs_b):
+                try:
+                    bres = fb.result()
+                    if bres:
+                        breadth_bundles[bres[0]] = bres
+                except Exception:
+                    continue
+
+    f_str, t_str = start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+    all_sessions = sorted({
+        b["sess"] for (_, b1m, _, _) in bundles.values() for b in b1m
+        if f_str <= b["sess"] <= t_str
+    })
+    if not all_sessions:
+        print(f"[!] No trading sessions found between {f_str} and {t_str}.")
+        return 1
+
+    print(
+        f"[System 7 v3 Backtest] Loaded {len(bundles)} symbols across {len(all_sessions)} trading sessions "
+        f"in {time.time() - t0:.1f}s. Running causal {args.scan_time} -> {args.eod_time} replay...",
+        flush=True,
+    )
+
+    # Shared option 1m bar cache across sessions (fetches each unique option key at most ONCE!)
+    opt_bars_cache = {}
+
+    def _ensure_opt_bars(opt_keys):
+        missing = [ok for ok in opt_keys if ok and ok not in opt_bars_cache]
+        if not missing:
+            return
+
+        def _fetch_one(ok):
+            try:
+                return ok, (
+                    s7.fetch_upstox_candles(ok, "1minute", fetch_from, end_dt, include_intraday=inc_intra) or []
+                )
+            except Exception:
+                return ok, []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(missing)))) as ex_o:
+            for ok, obars in ex_o.map(_fetch_one, missing):
+                opt_bars_cache[ok] = obars
+
+    all_trades = []
+    untriggered_total = 0
+    day_regimes = {}
+
+    for sess in all_sessions:
+        # ------------------------------------------------------------------
+        # PHASE 1: STRICTLY CAUSAL SCAN AT --scan-time (ZERO LOOK-AHEAD!)
+        # ------------------------------------------------------------------
+        nifty_ctx_scan = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, scan_min)
+        day_all_scan = []
+        day_quals_scan = []
+        causal_b1m_by_sym = {}
+
+        for sym, (_, b1m, dctx, tmeta) in bundles.items():
+            b_scan = _slice_bars_causal(b1m, sess, scan_min)
+            if not any(b["sess"] == sess for b in b_scan):
+                continue
+            causal_b1m_by_sym[sym] = b_scan
+            ev = s7.evaluate_symbol_session(
+                sym, b_scan, sess, mode=args.mode, orb_min=args.orb_min,
+                exit_style=ex_style, daily_ctx=dctx, target_meta=tmeta,
+                capital=args.capital, risk_pct_cap=args.risk_pct,
+                min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
+                audit_action="report", audit_start_min=audit_start_min,
+                live_audit=False, nifty_ctx=nifty_ctx_scan,
+                max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                strategy=args.strategy, time_stop_min=args.time_stop_min,
+                allow_trap_reversal=args.allow_trap_reversal,
+                min_pillar_score=min_p_score, friction_pct=args.friction_pct,
+                expiry_choice=expiry_choice, max_gap_atr=eff_max_gap_atr,
+            )
+            if ev:
+                if tmeta.get("spot_ref_px"):
+                    ev["spot_ref_px"] = float(tmeta["spot_ref_px"])
+                day_all_scan.append(ev)
+                if ev.get("qualified"):
+                    day_quals_scan.append(ev)
+
+        # Causal Market Regime at scan_time
+        regime_source = day_all_scan
+        if args.mode == "INDEX_OPTIONS" and breadth_bundles:
+            bw_rows = []
+            for bsym, (_, bb1m, bdctx, btmeta) in breadth_bundles.items():
+                bb_scan = _slice_bars_causal(bb1m, sess, scan_min)
+                if not any(b["sess"] == sess for b in bb_scan):
+                    continue
+                bev = s7.evaluate_symbol_session(
+                    bsym, bb_scan, sess, mode="STOCK_FNO", orb_min=args.orb_min,
+                    daily_ctx=bdctx, target_meta=btmeta, min_rvol=0.5, min_atr_pct=0.5,
+                    live_audit=False, nifty_ctx=nifty_ctx_scan, strategy=args.strategy,
+                    min_pillar_score=min_p_score, friction_pct=args.friction_pct,
+                )
+                if bev:
+                    bw_rows.append(bev)
+            if len(bw_rows) >= 4:
+                regime_source = bw_rows
+
+        regime_ctx = s7.compute_market_regime(regime_source, nifty_ctx_scan, sess)
+        day_regimes[sess] = str(regime_ctx.get("regime_bias") or "")
+
+        # Re-score Stage-1 qualified symbols in-memory with causal regime_ctx
+        if args.strategy != "classic" and day_quals_scan:
+            rescored = []
+            for qrow in day_quals_scan:
+                sym = qrow["symbol"]
+                _, _, dctx, tmeta = bundles[sym]
+                b_scan = causal_b1m_by_sym.get(sym) or []
+                ev_r = s7.evaluate_symbol_session(
+                    sym, b_scan, sess, mode=args.mode, orb_min=args.orb_min,
+                    exit_style=ex_style, daily_ctx=dctx, target_meta=tmeta,
+                    capital=args.capital, risk_pct_cap=args.risk_pct,
+                    min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
+                    audit_action="report", audit_start_min=audit_start_min,
+                    live_audit=False, nifty_ctx=nifty_ctx_scan, regime_ctx=regime_ctx,
+                    max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                    strategy=args.strategy, time_stop_min=args.time_stop_min,
+                    allow_trap_reversal=args.allow_trap_reversal,
+                    min_pillar_score=min_p_score, friction_pct=args.friction_pct,
+                    expiry_choice=expiry_choice, max_gap_atr=eff_max_gap_atr,
+                )
+                out_q = ev_r or qrow
+                if tmeta.get("spot_ref_px"):
+                    out_q["spot_ref_px"] = float(tmeta["spot_ref_px"])
+                rescored.append(out_q)
+            day_quals_scan = rescored
 
         day_trades = []
-        for unit_res in unit_results:
-            for outcomes, _ in unit_res:
-                for _, status, payload in outcomes:
-                    if status == "ok" and isinstance(payload, dict):
-                        day_trades.extend(extract_trades_from_row(day, payload, include_open_eod=args.include_open_eod))
+        day_untrig = 0
 
-        if s3._is_index_option_mode(args.mode) and s3.INDEX_OPTIONS_BEST_STRIKE_ONLY:
-            day_trades = _dedupe_best_index_strikes(day_trades)
+        # ------------------------------------------------------------------
+        # BRANCH A: STOCK_FNO & CASH_EQUITY
+        # ------------------------------------------------------------------
+        if args.mode in ("STOCK_FNO", "CASH_EQUITY"):
+            if args.strategy != "classic":
+                pre_cap = max(s7.DEFAULT_UOA_PRE_POOL, top_k * 4) if use_uoa else max(top_k * 3, 20)
+                selected, _ = s7.select_stage2_playable_pool(
+                    day_quals_scan, max_pool=pre_cap, enforce_playability=True,
+                )
+            else:
+                selected = s7.select_top_stocks_in_play(
+                    day_quals_scan, top_n=max(top_k * 3, 15), rvol_mode=args.rvol_mode,
+                    strategy=args.strategy, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
+                )
 
-        st = compute_stats(day_trades, win_r=args.win_r)
-        print(f"   -> {day}: {st['count']} trades | Win Rate: {st['win_rate']:.1f}% | Net R: {st['net_r']:+.2f}R")
+            # Stage-2 UOA Active-Chain (±2K) Filter + Real 1m Option LTP Hydration + Buy-Only Intraday BSM Payoff
+            if use_uoa and selected:
+                needed_keys = []
+                row_band_map = {}
+                for row in selected:
+                    sym = row["symbol"]
+                    si = row.get("strike_info") or {}
+                    _, _, _, tmeta = bundles[sym]
+                    otype = str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE"))
+                    band = s7.select_active_option_band(
+                        tmeta, float(row.get("ltp") or 0.0), otype,
+                        expiry_str=str(si.get("expiry") or ""), expiry_choice=expiry_choice,
+                        ref_sess=sess, band_steps=s7.DEFAULT_UOA_BAND_STEPS,
+                    )
+                    if not band and si.get("opt_key"):
+                        band = [(float(si.get("strike") or 0.0), str(si["opt_key"]))]
+                    row_band_map[sym] = band
+                    for _, ok in band:
+                        needed_keys.append(ok)
+                    if si.get("opt_key"):
+                        needed_keys.append(str(si["opt_key"]))
+                _ensure_opt_bars(needed_keys)
+
+                for row in selected:
+                    sym = row["symbol"]
+                    si = row.get("strike_info") or {}
+                    b_scan = causal_b1m_by_sym.get(sym) or []
+                    band = row_band_map.get(sym) or []
+                    if band:
+                        bars_by_k = {
+                            kv: _slice_bars_causal(opt_bars_cache.get(ok, []), sess, scan_min)
+                            for kv, ok in band if opt_bars_cache.get(ok)
+                        }
+                        row["uoa_ctx"] = s7.compute_intraday_uoa_metrics(
+                            bars_by_k, b_scan, sess,
+                            spot_px=float(row.get("ltp") or 0.0),
+                            strike=float(si.get("strike") or 0.0),
+                            dte=int(si.get("dte") or 15),
+                            opt_type=str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE")),
+                            cutoff_min=scan_min, lookback_days=uoa_lookback,
+                        )
+                    # Hydrate real option LTP at scan_time for exact Intrinsic/Extrinsic, Pure Alpha & Buy-Only BSM Payoff
+                    ok_sel = str(si.get("opt_key") or "")
+                    if ok_sel and opt_bars_cache.get(ok_sel):
+                        ob_scan = _slice_bars_causal(opt_bars_cache[ok_sel], sess, scan_min)
+                        day_ob_scan = [b for b in ob_scan if b["sess"] == sess and float(b.get("c") or 0.0) > 0.0]
+                        if day_ob_scan:
+                            real_ltp = float(day_ob_scan[-1]["c"])
+                            otype = str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE"))
+                            ie_r = s7.compute_intrinsic_extrinsic_metrics(
+                                spot_px=float(row.get("ltp") or 0.0), strike_px=float(si.get("strike") or 0.0),
+                                opt_type=otype, opt_ltp=real_ltp, daily_atr14=float(row.get("daily_atr14") or 0.0),
+                                bsm_abs_delta=float(si.get("est_delta") or 0.64), dte_days=int(si.get("dte") or 15),
+                                entry_px=float(row.get("entry_px") or 0.0), sl_px=float(row.get("spot_sl") or 0.0),
+                                t1_px=float(row.get("target_1") or 0.0), t2_px=float(row.get("target_2") or 0.0),
+                            )
+                            for k_ie in (
+                                "intrinsic_val", "extrinsic_val", "intrinsic_pct", "extrinsic_pct",
+                                "extrinsic_atr_burden", "breakeven_px", "opt_px_used", "high_extrinsic_burden",
+                                "intr_ladder_ready", "intr_at_entry", "intr_at_sl", "intr_at_t1", "intr_at_t2",
+                                "sl_stays_itm", "intr_t1_cover_pct", "intr_t2_cover_pct",
+                                "intr_t1_covers_px", "intr_t2_covers_px",
+                            ):
+                                si[k_ie] = ie_r[k_ie]
+                            si["intrinsic_theoretical"] = False
+                            rv_s = s7.underlying_annualized_rv(float(row.get("daily_atr_pct") or 2.0))
+                            t_s = max(float(si.get("dte") or 15), 0.5) / 365.0
+                            iv_s = s7.bsm_implied_vol(
+                                real_ltp, float(row.get("ltp") or 0.0), float(si.get("strike") or 0.0),
+                                t_s, otype, r=s7.NSE_RISK_FREE_RATE,
+                            )
+                            day_ub_scan = [b for b in b_scan if b["sess"] == sess and float(b.get("c") or 0.0) > 0.0]
+                            si["pure_alpha"] = s7.compute_pure_option_alpha(
+                                spot_now=float(row.get("ltp") or 0.0), strike_px=float(si.get("strike") or 0.0),
+                                opt_type=otype, dte_days=int(si.get("dte") or 15), opt_ltp_now=real_ltp,
+                                spot_open=float(row.get("open_px") or 0.0), iv_now=iv_s, rv_ann=rv_s,
+                                opt_bars_day=day_ob_scan, underlying_bars_day=day_ub_scan,
+                            )
+                            si["payoff_opt"] = s7.compute_bsm_stressed_payoff_optimizer(
+                                spot_px=float(row.get("ltp") or 0.0), strike_px=float(si.get("strike") or 0.0),
+                                opt_type=otype, entry_px=float(row.get("entry_px") or 0.0),
+                                sl_px=float(row.get("spot_sl") or 0.0), t1_px=float(row.get("target_1") or 0.0),
+                                t2_px=float(row.get("target_2") or 0.0), opt_ltp=real_ltp,
+                                dte_days=int(si.get("dte") or 15), iv_ann=(iv_s if iv_s is not None else rv_s),
+                                rv_ann=rv_s, high_extrinsic_burden=ie_r["high_extrinsic_burden"],
+                            )
+                            # Re-sync P5 S5.3 on hydrated option bars
+                            _pa_r = si.get("pure_alpha") or {}
+                            _po_r = si.get("payoff_opt") or {}
+                            _trap_r = bool(_pa_r.get("is_iv_crush_trap") and float(_pa_r.get("opt_alpha_pct") or 0.0) <= -4.0)
+                            _s53_ok = bool(_po_r.get("intraday_positive_ok")) and (not _trap_r) if _po_r.get("ready") else (not _trap_r)
+                            _sc_r = row.get("scorecard_10p") or row.get("scorecard_9p")
+                            if isinstance(_sc_r, dict):
+                                for _p in (_sc_r.get("pillars") or []):
+                                    if int(_p.get("id") or 0) == 5:
+                                        for _sol in (_p.get("solutions") or []):
+                                            if _sol.get("id") == "S5.3":
+                                                _sol["pass"] = _s53_ok
+                                        _p["score"] = sum(1 for _s in (_p.get("solutions") or []) if _s.get("pass"))
+                                        _p["good"] = (_p["score"] >= min_p_score)
+                                        break
+                                _pls = _sc_r.get("pillars") or []
+                                _sc_r["pillars_good"] = sum(1 for _p in _pls if _p.get("good"))
+                                _sc_r["total_score"] = sum(int(_p.get("score") or 0) for _p in _pls)
+                                _sc_r["all_good"] = (_sc_r["pillars_good"] == len(_pls))
+                                row["pillars_good_10"] = _sc_r["pillars_good"]
+                                row["pillar_total_50"] = _sc_r["total_score"]
+                                row["all_10_pillars_good"] = _sc_r["all_good"]
+
+                selected, _ = s7.apply_uoa_entry_filter(selected, enforce_filter=True)
+
+            if args.strategy != "classic" and selected:
+                selected = s7.apply_portfolio_pillar8_and_rank(
+                    selected, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
+                )
+            if args.only_all_10:
+                selected = [r for r in selected if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
+            if args.mode == "STOCK_FNO" and args.only_intraday_pos:
+                selected = [
+                    r for r in selected
+                    if not ((r.get("strike_info") or {}).get("payoff_opt") or {}).get("ready")
+                    or bool(((r.get("strike_info") or {}).get("payoff_opt") or {}).get("intraday_positive_ok"))
+                ]
+
+            dual = s7.build_dual_top5_lists(selected, top_k=top_k, min_pillar_score=min_p_score)
+            picks = _select_picks_from_dual(dual, args.list_filter, top_k)
+            l1_uids = {s7._row_uid(x) for x in dual["by_pillars"]}
+            l2_uids = {s7._row_uid(x) for x in dual["by_score"]}
+            both_uids = set(dual["both_keys"])
+
+            # PHASE 2: Forward EOD Resolution for Locked-In Picks
+            nifty_ctx_eod = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, eod_min)
+            for pick in picks:
+                sym = pick["symbol"]
+                _, full_b1m, dctx, tmeta = bundles[sym]
+                b_eod = _slice_bars_causal(full_b1m, sess, eod_min)
+                eod_ev = s7.evaluate_symbol_session(
+                    sym, b_eod, sess, mode=args.mode, orb_min=args.orb_min,
+                    exit_style=ex_style, daily_ctx=dctx, target_meta=tmeta,
+                    capital=args.capital, risk_pct_cap=args.risk_pct,
+                    min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
+                    audit_action="report", audit_start_min=audit_start_min,
+                    live_audit=False, nifty_ctx=nifty_ctx_eod, regime_ctx=regime_ctx,
+                    max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                    strategy=args.strategy, time_stop_min=args.time_stop_min,
+                    allow_trap_reversal=args.allow_trap_reversal,
+                    min_pillar_score=min_p_score, friction_pct=args.friction_pct,
+                    expiry_choice=expiry_choice, max_gap_atr=eff_max_gap_atr,
+                )
+                if not eod_ev:
+                    day_untrig += 1
+                    continue
+
+                # Optional real option 1m replay if the selected strike's 1m option candles were cached
+                opt_sim_res = None
+                si_p = pick.get("strike_info") or {}
+                po_p = si_p.get("payoff_opt") if isinstance(si_p.get("payoff_opt"), dict) else {}
+                ok_p = str(si_p.get("opt_key") or "")
+                ent_t_str = str(eod_ev.get("entry_time") or "")
+                if args.mode == "STOCK_FNO" and ok_p and opt_bars_cache.get(ok_p) and ent_t_str:
+                    day_ob_eod = [b for b in opt_bars_cache[ok_p] if b["sess"] == sess and int(b["min"]) <= eod_min]
+                    ent_m = _parse_hhmm_min(ent_t_str, -1)
+                    ext_m = _parse_hhmm_min(str(eod_ev.get("exit_time") or ""), -1) if eod_ev.get("exit_time") else -1
+                    opt_sim_res = simulate_buy_only_option_trade(
+                        day_ob_eod,
+                        entry_min=ent_m,
+                        opt_entry_px=float(po_p.get("p_entry_bsm") or si_p.get("opt_px_used") or 0.0),
+                        opt_sl_px=float(po_p.get("p_sl_bsm") or 0.0),
+                        opt_t1_px=float(po_p.get("p_t1_bsm") or 0.0),
+                        opt_t2_px=float(po_p.get("p_t2_bsm") or 0.0),
+                        eod_min=eod_min,
+                        exit_min_override=ext_m,
+                        lot_size=int(si_p.get("lot_size") or 0),
+                        lots=_extract_lots_from_qty_label(pick.get("qty_label") or ""),
+                    )
+
+                uid = s7._row_uid(pick)
+                tr = _build_trade_record(
+                    sess, pick, eod_ev, args=args, regime_bias=day_regimes[sess],
+                    in_both=(uid in both_uids), in_l1=(uid in l1_uids), in_l2=(uid in l2_uids),
+                    opt_sim_res=opt_sim_res,
+                )
+                if tr is None:
+                    day_untrig += 1
+                    continue
+                if (not args.include_open_eod) and tr["status"] in ("ACTIVE", "IN_TREND"):
+                    continue
+                day_trades.append(tr)
+
+        # ------------------------------------------------------------------
+        # BRANCH B: INDEX_OPTIONS (±5 Directional Strikes + Real Option Replay)
+        # ------------------------------------------------------------------
+        else:
+            idx_cands = day_quals_scan if day_quals_scan else [r for r in day_all_scan if float(r.get("ltp") or 0.0) > 0.0]
+            target_by_sym = {t["symbol"]: t for t in targets}
+            idx_eval_by_sym = {str(ir.get("symbol") or ""): ir for ir in idx_cands}
+
+            strike_targets = []
+            for ir in idx_cands:
+                isym = str(ir.get("symbol") or "")
+                tmeta = target_by_sym.get(isym)
+                spot_v = float(ir.get("spot_ref_px") or ir.get("ltp") or 0.0)
+                if not tmeta or spot_v <= 0.0:
+                    continue
+                ok_s1, _ = s7.elder_triple_screen_allows_underlying(ir, regime_ctx=regime_ctx, min_underlying_pillars=7)
+                if not ok_s1:
+                    continue
+                s_targs, _ = s7.build_index_option_strike_targets(
+                    tmeta, spot_px=spot_v, expiry_choice=expiry_choice,
+                    max_steps=strike_steps, ref_sess=sess,
+                    underlying_atr_pct=float(ir.get("daily_atr_pct") or 0.0),
+                    allowed_side=str(ir.get("side") or ""),
+                )
+                strike_targets.extend(s_targs)
+
+            _ensure_opt_bars([st.get("instrument_key") for st in strike_targets if st.get("instrument_key")])
+
+            strike_rows = []
+            for st_meta in strike_targets:
+                ok = str(st_meta.get("instrument_key") or "")
+                sb_full = opt_bars_cache.get(ok) or []
+                sb_scan = _slice_bars_causal(sb_full, sess, scan_min)
+                if not any(b["sess"] == sess for b in sb_scan):
+                    continue
+                usym = str(st_meta.get("underlying_symbol") or "")
+                uev = idx_eval_by_sym.get(usym)
+                sev = s7.evaluate_index_option_strike(
+                    uev, st_meta, sb_scan, sess,
+                    regime_ctx=regime_ctx, capital=args.capital,
+                    risk_pct_cap=args.risk_pct, min_pillar_score=min_p_score,
+                )
+                if sev and sev.get("qualified"):
+                    strike_rows.append(sev)
+
+            if strike_rows and args.strategy != "classic":
+                strike_rows = s7.apply_portfolio_pillar8_and_rank(
+                    strike_rows, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
+                )
+            if args.only_all_10:
+                strike_rows = [r for r in strike_rows if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
+            if args.only_intraday_pos:
+                strike_rows = [
+                    r for r in strike_rows
+                    if bool(((r.get("strike_info") or {}).get("payoff_opt") or {}).get("intraday_positive_ok"))
+                ]
+
+            dual = s7.build_dual_top5_lists(strike_rows, top_k=top_k, min_pillar_score=min_p_score)
+            picks = _select_picks_from_dual(dual, args.list_filter, top_k)
+            if args.best_strike_only and picks:
+                picks = _dedupe_best_index_strikes_scan(picks, top_k=top_k)
+
+            l1_uids = {s7._row_uid(x) for x in dual["by_pillars"]}
+            l2_uids = {s7._row_uid(x) for x in dual["by_score"]}
+            both_uids = set(dual["both_keys"])
+
+            # PHASE 2: Forward EOD Resolution on Real Option 1m Candles
+            nifty_ctx_eod = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, eod_min)
+            u_eod_cache = {}
+            for pick in picks:
+                usym = str(pick.get("underlying_symbol") or "")
+                if usym not in u_eod_cache and usym in bundles:
+                    _, u_full, u_dctx, u_tmeta = bundles[usym]
+                    u_b_eod = _slice_bars_causal(u_full, sess, eod_min)
+                    u_eod_cache[usym] = s7.evaluate_symbol_session(
+                        usym, u_b_eod, sess, mode="INDEX_OPTIONS", orb_min=args.orb_min,
+                        exit_style=ex_style, daily_ctx=u_dctx, target_meta=u_tmeta,
+                        capital=args.capital, risk_pct_cap=args.risk_pct,
+                        min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
+                        audit_action="report", audit_start_min=audit_start_min,
+                        live_audit=False, nifty_ctx=nifty_ctx_eod, regime_ctx=regime_ctx,
+                        max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                        strategy=args.strategy, time_stop_min=args.time_stop_min,
+                        allow_trap_reversal=args.allow_trap_reversal,
+                        min_pillar_score=min_p_score, friction_pct=args.friction_pct,
+                        expiry_choice=expiry_choice,
+                    )
+                u_eod = u_eod_cache.get(usym)
+                if not u_eod or (u_eod.get("status") == "PENDING" and not u_eod.get("entry_time")):
+                    day_untrig += 1
+                    continue
+
+                si_p = pick.get("strike_info") or {}
+                ok_p = str(si_p.get("opt_key") or "")
+                day_ob_eod = [b for b in (opt_bars_cache.get(ok_p) or []) if b["sess"] == sess and int(b["min"]) <= eod_min]
+                ent_m = _parse_hhmm_min(str(u_eod.get("entry_time") or pick.get("entry_time") or ""), -1)
+                ext_m = _parse_hhmm_min(str(u_eod.get("exit_time") or ""), -1) if u_eod.get("exit_time") else -1
+                opt_sim_res = simulate_buy_only_option_trade(
+                    day_ob_eod,
+                    entry_min=ent_m,
+                    opt_entry_px=float(pick.get("entry_px") or 0.0),
+                    opt_sl_px=float(pick.get("spot_sl") or 0.0),
+                    opt_t1_px=float(pick.get("target_1") or 0.0),
+                    opt_t2_px=float(pick.get("target_2") or 0.0),
+                    eod_min=eod_min,
+                    exit_min_override=ext_m,
+                    lot_size=int(si_p.get("lot_size") or 0),
+                    lots=_extract_lots_from_qty_label(pick.get("qty_label") or ""),
+                )
+                uid = s7._row_uid(pick)
+                tr = _build_trade_record(
+                    sess, pick, u_eod, args=args, regime_bias=day_regimes[sess],
+                    in_both=(uid in both_uids), in_l1=(uid in l1_uids), in_l2=(uid in l2_uids),
+                    opt_sim_res=opt_sim_res,
+                )
+                if tr is None:
+                    day_untrig += 1
+                    continue
+                if (not args.include_open_eod) and tr["status"] in ("ACTIVE", "IN_TREND"):
+                    continue
+                day_trades.append(tr)
+
+        st_d = compute_stats(day_trades, win_r=args.win_r)
+        opt_part = f" | Opt Avg: {st_d['opt_avg_ret_pct']:+.1f}%" if st_d["opt_count"] > 0 else ""
+        print(
+            f"  [{sess}] Regime: {day_regimes[sess]:<16} -> {st_d['count']} trades "
+            f"(Untrig: {day_untrig}) | Win%: {st_d['win_rate']:5.1f}% | Net R: {st_d['net_r']:+6.2f}R{opt_part}",
+            flush=True,
+        )
         all_trades.extend(day_trades)
+        untriggered_total += day_untrig
 
-    if s3._is_swing_mode(args.mode):
-        all_trades = _dedupe_swing_trades(all_trades)
-    if s3._is_index_option_mode(args.mode) and s3.INDEX_OPTIONS_BEST_STRIKE_ONLY:
-        all_trades = _dedupe_best_index_strikes(all_trades)
-
-    print_backtest_report(all_trades, args.mode, start_dt, end_dt, traded_days, args.win_r)
+    print_backtest_report(all_trades, untriggered_total, args, start_dt, end_dt, all_sessions, day_regimes)
     if args.csv_out and all_trades:
         save_trades_csv(all_trades, args.csv_out)
-    print(f"\nBacktest finished in {time.time() - t0:.2f}s ({sum(l.total_calls for l in s3.LIMITERS.values())} API calls).")
+    print(f"\nBacktest finished in {time.time() - t0:.2f}s.")
     return 0
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Historical Win-Rate Backtest Runner for System5.py")
-    p.add_argument("--mode", choices=["STOCK_FNO", "CASH_EQUITY", "INDEX_OPTIONS", "SWING_FNO", "SWING_INDEX"], default=s3.TRADING_MODE)
-    p.add_argument("--start-date", type=str, default=None, help="Start date YYYY-MM-DD (default: 7 days before end-date)")
-    p.add_argument("--end-date", type=str, default=None, help="End date YYYY-MM-DD (default: today IST)")
-    p.add_argument("--eod-time", type=str, default="15:30", help="Daily cutoff time HH:MM (default: 15:30)")
-    p.add_argument("--win-r", type=float, default=s3.PRIOR_ATTEMPT_MIN_POSITIVE_R, help="Minimum R-multiple to count as a win (default: 0.10)")
+    p = argparse.ArgumentParser(
+        description="Historical Causal Win-Rate Backtest Runner for System7_RVOL_ORB.py (System 7 v3 Buy-Only Engine)"
+    )
+    p.add_argument("--mode", choices=list(s7.VALID_MODES), default="STOCK_FNO", help="Trading mode (default: STOCK_FNO)")
+    p.add_argument("--strategy", choices=list(s7.VALID_STRATEGIES), default=s7.DEFAULT_STRATEGY, help="Strategy engine (default: hybrid)")
+    p.add_argument("--start-date", "--from", dest="start_date", type=str, default=None, help="Start date YYYY-MM-DD")
+    p.add_argument("--end-date", "--to", dest="end_date", type=str, default=None, help="End date YYYY-MM-DD (default: today IST)")
+    p.add_argument("--days", type=int, default=10, help="Lookback calendar days when --start-date is omitted (default: 10)")
+    p.add_argument("--scan-time", type=str, default="10:00", help="Causal point-in-time decision snapshot HH:MM IST (default: 10:00)")
+    p.add_argument("--eod-time", type=str, default="15:30", help="Forward EOD resolution cutoff HH:MM IST (default: 15:30)")
+    p.add_argument("--list-filter", choices=["list1", "list2", "both", "combined"], default="list1",
+                   help="Which Dual Top-5 list to trade: list1 (Cascade, default), list2 (Score), both (★ BOTH LISTS), or combined")
+    p.add_argument("--top-n", type=int, default=s7.DEFAULT_TOP_LIST_N, help="Max picks per day from chosen list (default: 5)")
+    p.add_argument("--win-r", type=float, default=0.10, help="Minimum Net R-multiple to count as a win (default: 0.10)")
     p.add_argument("--closed-only", dest="include_open_eod", action="store_false", default=True, help="Exclude trades still open at EOD")
-    p.add_argument("--expiry", type=str, default=None, help="Expiry choice: CURRENT, NEXT1, NEXT2, MONTHLY, NEXT_MONTHLY, or YYYY-MM-DD")
-    p.add_argument("--best-strike-only", dest="best_strike_only", action="store_true", default=None, help="Keep only 1 strike per index/direction (default: True)")
-    p.add_argument("--all-strikes", dest="best_strike_only", action="store_false", help="Evaluate all ITM/ATM index strikes separately")
-    p.add_argument("--csv-out", type=str, default="backtest_trades.csv", help="CSV output path for trade-by-trade log")
-    p.add_argument("--track", type=str, default="", help="Optional symbol filter/pin")
-    p.add_argument("--candle-tf", type=int, default=None, help="Override CANDLE_TF_MIN")
-    p.add_argument("--strikes-up", type=int, default=None, help="Override strikes above ATM")
-    p.add_argument("--strikes-down", type=int, default=None, help="Override strikes below ATM")
-    p.add_argument("--atr-tf", type=str, default=None, help="Override ATR_BASIS_TF")
+    p.add_argument("--only-all-10", action="store_true", default=False, help="Strictly backtest 10/10 pillar picks only")
+    p.add_argument("--only-intraday-pos", dest="only_intraday_pos", action="store_true", default=True,
+                   help="Strictly trade Buy-Only strikes passing Intraday +ve BSM payoff gate (default: ON)")
+    p.add_argument("--allow-neg-opt", dest="only_intraday_pos", action="store_false",
+                   help="Include Buy-Only strikes that fail the Intraday +ve BSM gate (for comparison)")
+    p.add_argument("--uoa-filter", dest="uoa_filter", action="store_true", default=True,
+                   help="Enable Stage-2 14d UOA option-chain filter & real 1m option replay in STOCK_FNO (default: ON)")
+    p.add_argument("--no-uoa-filter", dest="uoa_filter", action="store_false",
+                   help="Disable Stage-2 UOA option fetches (faster underlying-only backtest)")
+    p.add_argument("--uoa-lookback", type=int, default=s7.DEFAULT_UOA_LOOKBACK_DAYS, help="UOA lookback trading sessions (default: 14)")
+    p.add_argument("--expiry", type=str, default=s7.DEFAULT_EXPIRY_CHOICE,
+                   help="Expiry choice: current (default), next, next2, monthly, or YYYY-MM-DD")
+    p.add_argument("--strike-steps", type=int, default=s7.DEFAULT_INDEX_STRIKE_WINDOW,
+                   help="Index option ±strike window (max 5; default: 5)")
+    p.add_argument("--best-strike-only", dest="best_strike_only", action="store_true", default=True,
+                   help="Keep only #1 Buy-Only strike per index & direction (default: True)")
+    p.add_argument("--all-strikes", dest="best_strike_only", action="store_false",
+                   help="Evaluate all Top-N index option strikes separately")
+    p.add_argument("--track", type=str, default="", help="Optional comma-separated symbol filter (e.g. BANKNIFTY or NYKAA,BPCL)")
+    p.add_argument("--orb-min", type=int, default=s7.DEFAULT_ORB_MIN, choices=[5, 15], help="ORB minutes: 15 (default) or 5")
+    p.add_argument("--exit-style", type=str, default="", choices=["", "options", "eod"], help="Exit style override")
+    p.add_argument("--min-pillar-score", type=int, default=s7.DEFAULT_MIN_PILLAR_SCORE, choices=[3, 4, 5], help="Min score /5 per pillar (default: 4)")
+    p.add_argument("--min-rvol", type=float, default=None, help="Override minimum RVOL threshold")
+    p.add_argument("--rvol-mode", type=str, default=s7.DEFAULT_RVOL_MODE, choices=list(s7.VALID_RVOL_MODES), help="RVOL mode (default: both)")
+    p.add_argument("--min-atr-pct", type=float, default=s7.DEFAULT_MIN_ATR_PCT, help="Minimum Daily ATR %% (default: 1.2)")
+    p.add_argument("--max-reentries", type=int, default=s7.DEFAULT_MAX_REENTRIES, choices=[0, 1], help="Max causal re-entries (default: 1)")
+    p.add_argument("--time-stop-min", type=int, default=s7.DEFAULT_TIME_STOP_MIN, help="Options time-stop minutes (default: 45)")
+    p.add_argument("--no-trap-reversal", dest="allow_trap_reversal", action="store_false", default=True, help="Disable trap reversal flips")
+    p.add_argument("--friction-pct", type=float, default=s7.DEFAULT_FRICTION_PCT, help="Round-trip NSE friction %% (default: 0.12)")
+    p.add_argument("--capital", type=float, default=s7.DEFAULT_CAPITAL, help="Trading capital in INR (default: 500000)")
+    p.add_argument("--risk-pct", type=float, default=s7.DEFAULT_RISK_PCT, help="Account risk %% per trade (default: 1.0)")
+    p.add_argument("--max-stocks", type=int, default=0, help="Limit scanned universe size (0 = ALL)")
+    p.add_argument("--workers", type=int, default=s7.DEFAULT_WORKERS, help="Parallel fetch workers (default: 12)")
+    p.add_argument("--csv-out", type=str, default="backtest_system7_trades.csv", help="CSV output path for trade-by-trade log")
     return p.parse_args()
 
 
