@@ -2779,6 +2779,21 @@ def apply_portfolio_pillar8_and_rank(
         ps = sc.get("pillars") or []
         pre_pts = sum(int(p["score"]) for p in ps if p.get("id") != 8)
         pre_good = sum(1 for p in ps if p.get("id") != 8 and int(p["score"]) >= min_pillar_score)
+        if x.get("is_option_strike"):
+            # Deterministic Natenberg optimal mild-ITM delta (~0.62Δ) & liquidity ordering
+            # (eliminates non-deterministic concurrent thread-completion tie-breaking!)
+            si_k = x.get("strike_info") or {}
+            b_del = abs(float(si_k.get("bsm_delta") or si_k.get("est_delta") or 0.50))
+            return (
+                st_bucket.get(x.get("status"), 3),
+                -pre_good,
+                -pre_pts,
+                -float(x.get("inst_rank_score") or 0.0),
+                round(abs(b_del - 0.62), 4),
+                -float(x.get("turnover_cr") or 0.0),
+                abs(int(x.get("strike_offset") or 0)),
+                str(x.get("symbol") or ""),
+            )
         return (
             st_bucket.get(x.get("status"), 3),
             -pre_good,
@@ -4424,22 +4439,53 @@ def evaluate_index_option_strike(
     u_sl = float(underlying_eval.get("spot_sl") or underlying_eval.get("initial_sl") or u_ltp)
     u_t1 = float(underlying_eval.get("target_1") or u_entry)
     u_t2 = float(underlying_eval.get("target_2") or u_t1)
+    u_chand = float(underlying_eval.get("chandelier_sl") or 0.0)
 
     def _project_opt_px(base_opt: float, d_spot: float) -> float:
         return round(max(0.05, base_opt + bsm_delta * d_spot + 0.5 * bsm_gamma * d_spot * d_spot), 2)
 
     u_state = str(underlying_eval.get("status") or "PENDING")
+    u_entry_min = _parse_hhmm_min(str(underlying_eval.get("entry_time") or ""), -1) if underlying_eval.get("entry_time") else -1
     if u_state == "PENDING":
         opt_entry_px = _project_opt_px(opt_ltp, u_entry - u_ltp)
     else:
-        opt_entry_px = round(opt_ltp, 2)
+        # Anchor ACTIVE/IN_TREND option entry strictly to the causal option bar at entry_time
+        opt_entry_px = 0.0
+        if day_opt and u_entry_min >= SESSION_OPEN_MIN:
+            at_or_after = [b for b in day_opt if int(b.get("min", 0)) >= u_entry_min]
+            if at_or_after:
+                opt_entry_px = round(float(at_or_after[0]["c"]), 2)
+            else:
+                nearest_b = min(day_opt, key=lambda b: abs(int(b.get("min", 0)) - u_entry_min))
+                opt_entry_px = round(float(nearest_b["c"]), 2)
+        if opt_entry_px <= 0.0:
+            opt_entry_px = _project_opt_px(opt_ltp, u_entry - u_ltp)
+
     opt_sl_px = _project_opt_px(opt_entry_px, u_sl - u_entry)
     if opt_sl_px >= opt_entry_px:
         opt_sl_px = round(max(0.05, opt_entry_px - max(0.05, abs(u_entry - u_sl) * max(bsm_abs_delta, 0.15))), 2)
     opt_t1_px = max(round(opt_entry_px + 0.05, 2), _project_opt_px(opt_entry_px, u_t1 - u_entry))
     opt_t2_px = max(round(opt_t1_px + 0.05, 2), _project_opt_px(opt_entry_px, u_t2 - u_entry))
+    opt_chand_px = _project_opt_px(opt_entry_px, u_chand - u_entry) if u_chand > 0.0 else 0.0
     opt_risk_dist = max(round(opt_entry_px - opt_sl_px, 2), 0.05)
     opt_risk_pct = round((opt_risk_dist / max(opt_entry_px, EPS)) * 100.0, 2)
+
+    # Compute true option-premium move_r, MAE, and MFE strictly from post-entry option bars
+    if u_state == "PENDING":
+        opt_move_r = 0.0
+        opt_mae_r = 0.0
+        opt_mfe_r = 0.0
+    else:
+        opt_move_r = round((opt_ltp - opt_entry_px) / max(opt_risk_dist, EPS), 2)
+        post_opt = [b for b in day_opt if (u_entry_min < 0 or int(b.get("min", 0)) >= u_entry_min)]
+        if post_opt:
+            min_opt_l = min(float(b["l"]) for b in post_opt)
+            max_opt_h = max(float(b["h"]) for b in post_opt)
+            opt_mae_r = round(max(0.0, (opt_entry_px - min_opt_l) / max(opt_risk_dist, EPS)), 2)
+            opt_mfe_r = round(max(0.0, (max_opt_h - opt_entry_px) / max(opt_risk_dist, EPS)), 2)
+        else:
+            opt_mae_r = round(max(0.0, (opt_entry_px - opt_ltp) / max(opt_risk_dist, EPS)), 2)
+            opt_mfe_r = round(max(0.0, (opt_ltp - opt_entry_px) / max(opt_risk_dist, EPS)), 2)
 
     # Regime-scaled 1R position sizing in option lots
     reg_size_mult = float((regime_ctx or {}).get("regime_size_mult") or 1.0)
@@ -4582,8 +4628,12 @@ def evaluate_index_option_strike(
         "entry_px": opt_entry_px,
         "spot_sl": opt_sl_px,
         "initial_sl": opt_sl_px,
+        "chandelier_sl": opt_chand_px,
         "target_1": opt_t1_px,
         "target_2": opt_t2_px,
+        "move_r": opt_move_r,
+        "mae_r": opt_mae_r,
+        "mfe_r": opt_mfe_r,
         "sl_basis": f"{usym} SL {u_sl:.1f} (McMillan Δ-Γ)",
         "risk_dist": opt_risk_dist,
         "risk_pct": opt_risk_pct,
@@ -6633,7 +6683,8 @@ def run_live_scan(args):
                 flush=True,
             )
             strike_bundles = {}
-            opt_from_1m = target_d - timedelta(days=5)
+            uoa_lookback_idx = max(5, int(getattr(args, "uoa_lookback", DEFAULT_UOA_LOOKBACK_DAYS) or DEFAULT_UOA_LOOKBACK_DAYS))
+            opt_from_1m = target_d - timedelta(days=max(24, int(uoa_lookback_idx * 2.0)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(strike_targets)))) as ex_s:
                 futs_s = [ex_s.submit(_fetch_symbol_bundle, st, opt_from_1m, target_d, inc_intra, cutoff_dt) for st in strike_targets]
                 for fs in concurrent.futures.as_completed(futs_s):
@@ -6699,6 +6750,44 @@ def run_live_scan(args):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(enrich_uids)))) as ex_sq:
                     enriched = list(ex_sq.map(_enrich_strike, strike_rows))
                 strike_rows = [r for r in enriched if isinstance(r, dict) and r.get("qualified")]
+
+            # Compute 14-day Active-Chain (±2K) UOA telemetry for INDEX_OPTIONS at ZERO extra API calls
+            if strike_rows:
+                cut_m_idx = (cutoff_dt.hour * 60 + cutoff_dt.minute) if cutoff_dt is not None else None
+                uoa_by_grp = {}
+                grp_bars = {}
+                grp_meta = {}
+                for srow in strike_rows:
+                    suid = _row_uid(srow)
+                    stup = strike_bundles.get(suid)
+                    if not stup:
+                        continue
+                    sb1m, smeta, s_use_sess = stup
+                    grp_k = (str(srow.get("underlying_symbol") or ""), str(srow.get("opt_type") or "CE"))
+                    k_v = float(srow.get("strike") or 0.0)
+                    if abs(int(srow.get("strike_offset") or 0)) <= DEFAULT_UOA_BAND_STEPS:
+                        grp_bars.setdefault(grp_k, {})[k_v] = sb1m
+                        grp_meta[grp_k] = (
+                            s_use_sess,
+                            float(srow.get("underlying_spot") or 0.0),
+                            int((srow.get("strike_info") or {}).get("dte") or 15),
+                        )
+                for grp_k, bdict in grp_bars.items():
+                    usym_g, otype_g = grp_k
+                    ut = bundle_by_sym.get(usym_g)
+                    ub1m = ut[0] if ut else []
+                    s_sess_g, spx_g, dte_g = grp_meta[grp_k]
+                    u_ctx = compute_intraday_uoa_metrics(
+                        bdict, ub1m, s_sess_g,
+                        spot_px=spx_g, dte=dte_g, opt_type=otype_g,
+                        cutoff_min=cut_m_idx, lookback_days=uoa_lookback_idx,
+                    )
+                    apply_uoa_entry_filter([{"uoa_ctx": u_ctx}], enforce_filter=False)
+                    uoa_by_grp[grp_k] = u_ctx
+                for srow in strike_rows:
+                    grp_k = (str(srow.get("underlying_symbol") or ""), str(srow.get("opt_type") or "CE"))
+                    if grp_k in uoa_by_grp:
+                        srow["uoa_ctx"] = dict(uoa_by_grp[grp_k])
 
             if strike_rows and args.strategy != "classic":
                 strike_rows = apply_portfolio_pillar8_and_rank(
