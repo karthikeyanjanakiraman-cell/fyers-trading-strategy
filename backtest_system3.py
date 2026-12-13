@@ -694,13 +694,27 @@ def run_backtest(args):
     univ = s7.load_nse_universe(ref_date=end_dt)
     targets = list(univ["indices"] if args.mode == "INDEX_OPTIONS" else univ["stocks"])
     if args.track:
-        want = {x.strip().upper() for x in re.split(r"[,;]+", args.track) if x.strip()}
-        filtered = [t for t in targets if str(t.get("symbol") or "").upper() in want]
-        if filtered:
-            targets = filtered
-        else:
-            print(f"[!] --track '{args.track}' matched 0 instruments in {args.mode} universe.")
-            return 1
+        raw_tokens = [x.strip().upper() for x in re.split(r"[,;\s]+", str(args.track)) if x.strip()]
+        want = {x for x in raw_tokens if x not in ("NONE", "ALL", "*", "-", "NULL")}
+        if want:
+            filtered = [
+                t for t in targets
+                if str(t.get("symbol") or "").upper() in want
+                or any(w in str(t.get("symbol") or "").upper() for w in want)
+            ]
+            if filtered:
+                targets = filtered
+                print(
+                    f"[System 7 Backtest] --track matched {len(targets)} {args.mode} symbol(s): "
+                    f"{', '.join(str(t.get('symbol')) for t in targets[:10])}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[System 7 Backtest] [info] --track matched 0 instruments in {args.mode} universe "
+                    f"-> scanning full {args.mode} universe ({len(targets)} symbols).",
+                    flush=True,
+                )
     if args.max_stocks > 0:
         targets = targets[:args.max_stocks]
 
