@@ -121,7 +121,9 @@ DEFAULT_KILL_SWITCH_R = -2.5      # P8.3: Daily drawdown kill-switch in R
 DEFAULT_FRICTION_PCT = 0.12       # P9.3: Realistic NSE round-trip spot-equivalent slippage + STT/brokerage %
 DEFAULT_ORB_MIN = 15              # 15m ORB eliminates NSE 09:15-09:20 pre-open clearing whipsaw (5 also supported)
 DEFAULT_MIN_RVOL = 2.0            # >= 2.0x 14-day average volume (classic/cash/System-5 parity floor)
-DEFAULT_SIP_MIN_RVOL = 1.0        # Zarattini, Barbon & Aziz (2024, SSRN 4729284) >= 1.0x Stocks-in-Play floor for Stage-1 STOCK_FNO + UOA discovery
+DEFAULT_SIP_MIN_RVOL = 1.5        # Empirically validated >= 1.5x RVOL floor for STOCK_FNO + UOA & INDEX_OPTIONS (<1.5x bled in both modes)
+DEFAULT_BUY_ONLY_MIN_RR_STOCK = 1.00  # Empirically validated Buy-Only BSM Net R:R floor for STOCK_FNO (>=1.00R)
+DEFAULT_BUY_ONLY_MIN_RR_INDEX = 0.85  # Empirically validated Buy-Only BSM Net R:R floor for INDEX_OPTIONS (>=0.85R)
 DEFAULT_UOA_PRE_POOL = 40         # Broad playable candidate pool sent to Stage-2 ±2K UOA (eliminates 15-20 pool starvation)
 DEFAULT_MIN_FNO_ADV_CR = 50.0     # Amihud (2002) / Zarattini-Aziz (2024) min 14d Average Daily Rupee Turnover (Rs.50 Cr/day) for liquid F&O
 DEFAULT_MIN_ATR_PCT = 1.20        # >= 1.2% daily ATR(14)
@@ -1046,6 +1048,7 @@ def select_atm_option_strike(
     entry_px: float = 0.0,
     sl_px: float = 0.0,
     target_2_px: float = 0.0,
+    min_rr_t1: float = DEFAULT_BUY_ONLY_MIN_RR_STOCK,
 ):
     """
     P5 Institutional BUY-ONLY Option Strike Selector (Single-Leg Intraday Positive Payoff + Deep-ITM IV Shield):
@@ -1141,6 +1144,7 @@ def select_atm_option_strike(
             iv_ann=iv_eval_ann,
             rv_ann=rv_ann_est,
             high_extrinsic_burden=c_ie["high_extrinsic_burden"],
+            min_rr_t1=min_rr_t1,
         )
         return ck, c_delta, c_ie, c_po
 
@@ -3037,12 +3041,24 @@ def assess_intraday_playability(row):
         return False, st_opt or "CLOSED", 3 if st_opt != "EXPIRED" else 4
 
     st = str(row.get("status") or "")
-    if st in ("ACTIVE", "IN_TREND"):
-        return True, "LIVE", 0
     if st == "EXPIRED":
         return False, "EXPIRED", 4
     if st in ("TRAIL_EXIT", "EOD_EXIT", "TIME_VWAP_EXIT", "STALL_EXIT_10AM", "SL_HIT"):
         return False, "CLOSED", 3
+
+    # Empirically validated hard strategy leak vetoes (apply to BOTH live & pending stock setups):
+    #   1) VWAP FLAG PULLBACK lost heavily across both 09:30 & 10:00 backtests (16.7% WR)
+    #   2) COUNTER_TREND (SHORT in BULLISH TREND / LONG in BEARISH TREND) bled across both runs
+    pb_norm = str(row.get("playbook") or "").upper()
+    if pb_norm == "VWAP FLAG PULLBACK":
+        return False, "VWAP_FLAG_LEAK", 4
+    side = str(row.get("side") or "LONG").upper()
+    reg_b = str(row.get("regime_bias") or "").upper()
+    if (reg_b == "BULLISH TREND" and side == "SHORT") or (reg_b == "BEARISH TREND" and side == "LONG"):
+        return False, "COUNTER_TREND", 4
+
+    if st in ("ACTIVE", "IN_TREND"):
+        return True, "LIVE", 0
 
     # Unentered PENDING setup: enforce published institutional invalidation rules
     atr_used = float(row.get("atr_used_pct") or 0.0)
@@ -3050,8 +3066,6 @@ def assess_intraday_playability(row):
         return False, "ATR_EXHAUSTED", 4
     if bool(row.get("sl_breached_pending")):
         return False, "SL_BREACHED", 4
-
-    side = str(row.get("side") or "LONG")
     ltp = float(row.get("ltp") or 0.0)
     vwap = float(row.get("vwap") or 0.0)
     if ltp > 0.0 and vwap > 0.0:
@@ -4334,8 +4348,9 @@ def evaluate_symbol_session(
             spot_atr14=daily_atr14,
             opt_ltp=_oq_ltp,
             entry_px=entry_px,
-            sl_px=(active_sl if active_sl > 0.0 else spot_sl),
+            sl_px=(spot_sl if spot_sl > 0.0 else active_sl),
             target_2_px=tgt_2,
+            min_rr_t1=(DEFAULT_BUY_ONLY_MIN_RR_INDEX if mode == "INDEX_OPTIONS" else DEFAULT_BUY_ONLY_MIN_RR_STOCK),
         )
         if strike_info and strike_info["lot_size"] > 0:
             per_lot_risk = max(1.0, risk_dist * strike_info["est_delta"] * strike_info["lot_size"])
@@ -4434,6 +4449,7 @@ def evaluate_symbol_session(
         "strategy": strat,
         "mode": mode,
         "side": side,
+        "regime_bias": str((regime_ctx or {}).get("regime_bias") or ""),
         "action_label": action_label,
         "playbook": playbook,
         "setup_kind": playbook,
@@ -4879,6 +4895,11 @@ def elder_triple_screen_allows_underlying(underlying_eval, regime_ctx=None, min_
     if u_p10 < int(min_underlying_pillars):
         return False, f"Underlying {u_p10}/10 < {int(min_underlying_pillars)}/10 Institutional Minimum"
 
+    u_rvol = float(underlying_eval.get("rvol") or 0.0)
+    u_hdays = int(underlying_eval.get("hist_days_rvol") or 0)
+    if u_hdays >= 1 and u_rvol < DEFAULT_SIP_MIN_RVOL:
+        return False, f"Underlying RVOL {u_rvol:.2f}x < {DEFAULT_SIP_MIN_RVOL:.1f}x Minimum"
+
     return True, "Elder Screen 1 & Underlying Qualified"
 
 
@@ -5098,15 +5119,18 @@ def compute_bsm_stressed_payoff_optimizer(
     iv_crush_pp=None,
     friction_pct: float = DEFAULT_FRICTION_PCT,
     high_extrinsic_burden: bool = False,
+    min_rr_t1: float = DEFAULT_BUY_ONLY_MIN_RR_STOCK,
 ):
     """
     Solution #2 (BUY-ONLY Edition): Full BSM Stress-Tested Intraday Positive Option Payoff Validator:
       - Strictly evaluates single-leg BUY CE/PE options (NEVER recommends Debit Spreads or Futures).
-      - Re-prices the option at Entry, SL, T1, and T2 via exact Black-Scholes-Merton (full Delta+Gamma+Theta+Vega),
+      - Re-prices the option at Entry, Initial SL, T1, and T2 via exact Black-Scholes-Merton (full Delta+Gamma+Theta+Vega),
         incorporating intraday Theta burn (hold_hours_t1=2h, hold_hours_sl=0.75h), realistic post-ORB IV crush stress,
         and round-trip bid-ask spread / NSE friction.
+      - Enforces a 4.0% minimum structural option risk floor so trailed breakeven stops can NEVER collapse
+        the denominator and produce fake 10R-20R projections.
       - Verifies whether buying this single-leg option yields strictly POSITIVE net intraday profit & R:R at T1
-        (`intraday_positive_ok`: Net T1 > 0, Net T1 ROC >= +1.5%, Net R:R >= 0.70, Theta/IV Drag < 48%).
+        (`intraday_positive_ok`: Net T1 > 0, Net T1 ROC >= +1.5%, Net R:R >= min_rr_t1, Theta/IV Drag < 48%).
       - Outputs optimal_vehicle in {"BUY_OPT", "SKIP_OPT"} with exact T1/T2/SL net ₹ & % payoff and Drag %.
     """
     ot = str(opt_type or "CE").upper()
@@ -5156,8 +5180,10 @@ def compute_bsm_stressed_payoff_optimizer(
 
     p_ent = max(0.05, _bsm_px(ent, k_px, t_yr, sig) + calib)
     p_sl = max(0.05, _bsm_px(sl, k_px, t_sl, sig_sl) + calib)
-    if p_sl >= p_ent:
-        p_sl = max(0.05, p_ent * 0.95)
+    # Enforce realistic >= 4% option risk floor so trailed breakeven stops can never collapse risk_pts to ₹0.05
+    min_opt_risk = max(0.05, p_ent * 0.04)
+    if (p_ent - p_sl) < min_opt_risk:
+        p_sl = max(0.05, p_ent - min_opt_risk)
     p_t1_nod = max(p_ent + 0.05, _bsm_px(t1, k_px, t_yr, sig) + calib)
     p_t1 = max(0.05, _bsm_px(t1, k_px, t_t1, sig_t1) + calib)
     p_t2 = max(0.05, _bsm_px(t2, k_px, t_t2, sig_t1) + calib)
@@ -5173,7 +5199,7 @@ def compute_bsm_stressed_payoff_optimizer(
     theta_iv_drag_rs = max(0.0, p_t1_nod - p_t1)
     theta_iv_drag_pct = round(min(100.0, (theta_iv_drag_rs / gross_t1_gain) * 100.0), 1)
 
-    naked_risk_net = max(0.05, (p_ent - p_sl) + rt_cost_naked)
+    naked_risk_net = max(min_opt_risk, (p_ent - p_sl) + rt_cost_naked)
     naked_t1_net = (p_t1 - p_ent) - rt_cost_naked
     naked_t2_net = (p_t2 - p_ent) - rt_cost_naked
     naked_rr_t1 = round(naked_t1_net / naked_risk_net, 2)
@@ -5183,10 +5209,11 @@ def compute_bsm_stressed_payoff_optimizer(
     naked_sl_loss_pct = round((naked_risk_net / max(p_ent, EPS)) * 100.0, 1)
 
     # Strict BUY-ONLY Intraday Positive Payoff Gate (must stay clearly positive after Theta + IV Crush + Friction)
+    req_rr = max(0.50, float(min_rr_t1 or DEFAULT_BUY_ONLY_MIN_RR_STOCK))
     intraday_positive_ok = bool(
         (naked_t1_net > 0.0)
         and (naked_roc_t1 >= 1.5)
-        and (naked_rr_t1 >= 0.70)
+        and (naked_rr_t1 >= req_rr)
         and (theta_iv_drag_pct < 48.0)
     )
     if intraday_positive_ok:
@@ -5316,7 +5343,7 @@ def evaluate_index_option_strike(
 
     # McMillan Underlying-Anchored Structural Levels (basis-adjusted to Spot scale for exact Intrinsic Ladder & BSM Re-Pricing)
     u_entry = float(underlying_eval.get("entry_px") or underlying_eval.get("entry_trigger") or u_ltp)
-    u_sl = float(underlying_eval.get("spot_sl") or underlying_eval.get("initial_sl") or u_ltp)
+    u_sl = float(underlying_eval.get("initial_sl") or underlying_eval.get("spot_sl") or u_ltp)
     u_t1 = float(underlying_eval.get("target_1") or u_entry)
     u_t2 = float(underlying_eval.get("target_2") or u_t1)
     u_chand = float(underlying_eval.get("chandelier_sl") or 0.0)
@@ -5374,6 +5401,7 @@ def evaluate_index_option_strike(
         rv_ann=rv_ann,
         spread_pct=live_sp_pct,
         high_extrinsic_burden=ie["high_extrinsic_burden"],
+        min_rr_t1=DEFAULT_BUY_ONLY_MIN_RR_INDEX,
     )
 
     # Update strike_info with exact BSM Greeks, Intrinsic/Extrinsic Ladder, Pure Alpha & Payoff Optimizer
@@ -8058,7 +8086,7 @@ def run_live_scan(args):
                             strike_px=float(si.get("strike") or 0.0),
                             opt_type=str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE")),
                             entry_px=float(row.get("entry_px") or 0.0),
-                            sl_px=float(row.get("spot_sl") or 0.0),
+                            sl_px=float(row.get("initial_sl") or row.get("spot_sl") or 0.0),
                             t1_px=float(row.get("target_1") or 0.0),
                             t2_px=float(row.get("target_2") or 0.0),
                             opt_ltp=_real_opt_ltp,
@@ -8066,6 +8094,7 @@ def run_live_scan(args):
                             iv_ann=(_iv_s if _iv_s is not None else _rv_s),
                             rv_ann=_rv_s,
                             high_extrinsic_burden=_ie_real["high_extrinsic_burden"],
+                            min_rr_t1=DEFAULT_BUY_ONLY_MIN_RR_STOCK,
                         )
                         si["use_debit_spread"] = False
                         si["debit_spread_contract"] = ""
@@ -8117,12 +8146,13 @@ def run_live_scan(args):
                     flush=True,
                 )
 
-        # Final Cross-Sectional Portfolio Pass (Pillar 8 + exact All-10-Pillars ranking & optional --only-all-10 filter)
+        # Final Cross-Sectional Portfolio Pass (Pillar 8 + exact All-10-Pillars ranking & STOCK_FNO 10/10 ELITE gate)
         if args.strategy != "classic":
             selected = apply_portfolio_pillar8_and_rank(
                 selected, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
             )
-            if only_all_9:
+            enforce_all10 = only_all_9 or (args.mode == "STOCK_FNO" and not bool(getattr(args, "allow_sub_10", False)))
+            if enforce_all10:
                 selected = [r for r in selected if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
         keep_n = max(args.top_n, top_list_n * 2)
         selected = selected[:keep_n]
@@ -8538,7 +8568,9 @@ def main():
     p.add_argument("--min-pillar-score", type=int, default=DEFAULT_MIN_PILLAR_SCORE, choices=[3, 4, 5],
                    help="Minimum score out of 5 required per pillar to count as GOOD (default: 4 -> allows at most 1 broken solution)")
     p.add_argument("--only-all-10", "--only-all-9", dest="only_all_9", action="store_true", default=False,
-                   help="Strictly return ONLY stocks/strikes that pass ALL 10 pillars (score >= --min-pillar-score on every pillar 1..10)")
+                   help="Strictly return ONLY stocks/strikes that pass ALL 10 pillars (default ON for STOCK_FNO; use --allow-sub-10 to include <=9/10)")
+    p.add_argument("--allow-sub-10", dest="allow_sub_10", action="store_true", default=False,
+                   help="Allow <=9/10 pillar stocks in STOCK_FNO mode (default: OFF — STOCK_FNO enforces 10/10 ELITE)")
     p.add_argument("--top-list-n", type=int, default=DEFAULT_TOP_LIST_N,
                    help="Top N items shown in EACH sorted list: List 1 (by Pillars /10) and List 2 (by Score /50) (default: 5)")
     p.add_argument("--expiry", default=DEFAULT_EXPIRY_CHOICE,
@@ -8567,7 +8599,7 @@ def main():
                    help="Disable the 14-day intraday Option-Strike Volume Contribution %% (UOA) entry filter")
     p.add_argument("--uoa-lookback", type=int, default=DEFAULT_UOA_LOOKBACK_DAYS,
                    help="Trading-session lookback window for intraday option-strike volume contribution %% (default: 14)")
-    p.add_argument("--min-rvol", type=float, default=None, help="Minimum Relative Volume multiple (default: 1.0x Zarattini-Aziz floor for STOCK_FNO+UOA; 2.0x otherwise)")
+    p.add_argument("--min-rvol", type=float, default=None, help="Minimum Relative Volume multiple (default: 1.5x empirically validated floor for STOCK_FNO+UOA; 2.0x otherwise)")
     p.add_argument("--rvol-mode", default=DEFAULT_RVOL_MODE, choices=VALID_RVOL_MODES, help="RVOL mode: both (default), open, session")
     p.add_argument("--min-atr-pct", type=float, default=DEFAULT_MIN_ATR_PCT, help="Minimum 14-day Daily ATR %% (default: 1.2)")
     p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, help="Shortlist pool size before Dual Top-5 ranking (default: 10)")
