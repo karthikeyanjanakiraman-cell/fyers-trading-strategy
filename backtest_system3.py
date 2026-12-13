@@ -29,15 +29,89 @@ import sys
 import csv
 import time
 import argparse
+import importlib.util
 import concurrent.futures
 from datetime import datetime, timedelta
 
-# Ensure System7_RVOL_ORB.py in the same directory is importable
+# Ensure same directory is importable and auto-locate System 7 v3 engine even if renamed or in a subfolder
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-import System7_RVOL_ORB as s7
+
+def _load_system7_engine():
+    """
+    Locate and import the System 7 v3 engine module automatically:
+      1) Checks optional SYSTEM7_ENGINE_FILE env var.
+      2) Tries standard `import System7_RVOL_ORB`.
+      3) Scans repo root and subfolders (e.g. public/, scripts/) for any .py file
+         containing System 7 v3's signature (evaluate_symbol_session + build_dual_top5_lists),
+         so it works even if renamed (e.g., System5.py, System7.py, scanner.py).
+    """
+    env_path = str(os.environ.get("SYSTEM7_ENGINE_FILE") or "").strip()
+    if env_path and os.path.isfile(env_path):
+        spec = importlib.util.spec_from_file_location("System7_RVOL_ORB", env_path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["System7_RVOL_ORB"] = mod
+        spec.loader.exec_module(mod)
+        print(f"[System 7 Backtest] Loaded engine from SYSTEM7_ENGINE_FILE: {env_path}", flush=True)
+        return mod
+
+    try:
+        import System7_RVOL_ORB as mod
+        return mod
+    except ModuleNotFoundError:
+        pass
+
+    self_path = os.path.abspath(__file__)
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
+    found_py = []
+    candidates = []
+    for root, dirs, files in os.walk(SCRIPT_DIR):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fn in sorted(files):
+            if not fn.endswith(".py"):
+                continue
+            fpath = os.path.abspath(os.path.join(root, fn))
+            if fpath == self_path:
+                continue
+            rel = os.path.relpath(fpath, SCRIPT_DIR)
+            found_py.append(rel)
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                    head = fh.read()
+                if "def evaluate_symbol_session(" in head and "def build_dual_top5_lists(" in head:
+                    # Prefer exact name or latest Buy-Only version if multiple copies exist
+                    prio = (
+                        0 if fn == "System7_RVOL_ORB.py" else 1,
+                        0 if "intraday_positive_ok" in head else 1,
+                        0 if root == SCRIPT_DIR else 1,
+                        rel,
+                    )
+                    candidates.append((prio, fpath, rel))
+            except Exception:
+                continue
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        _, best_path, best_rel = candidates[0]
+        spec = importlib.util.spec_from_file_location("System7_RVOL_ORB", best_path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["System7_RVOL_ORB"] = mod
+        spec.loader.exec_module(mod)
+        print(f"[System 7 Backtest] Auto-detected System 7 v3 engine: {best_rel}", flush=True)
+        return mod
+
+    raise ModuleNotFoundError(
+        "Could not find System7_RVOL_ORB.py (or any System 7 v3 engine file containing "
+        "'def evaluate_symbol_session' and 'def build_dual_top5_lists') in the repository.\n"
+        f"Searched under: {SCRIPT_DIR}\n"
+        f"Python files found: {found_py or '(none)'}\n"
+        "Fix: Commit/upload System7_RVOL_ORB.py to your repository root (or set SYSTEM7_ENGINE_FILE)."
+    )
+
+
+s7 = _load_system7_engine()
 
 
 def _parse_date(s: str):
