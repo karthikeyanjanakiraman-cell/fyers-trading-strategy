@@ -1041,13 +1041,16 @@ def select_atm_option_strike(
     high_iv_mode: bool = False,
     dte_roll_days: int = DEFAULT_DTE_ROLL_DAYS,
     expiry_choice: str = "",
+    spot_atr14: float = 0.0,
+    opt_ltp: float = 0.0,
 ):
     """
-    P5 Institutional Option Strike Selector (0.60-0.70Δ Mild-ITM + DTE<=5 Roll + Vertical Debit Spread):
-      - P5.1: Prefers ITM-1 (~0.64 Delta) to minimize Vega/Theta bleed without deep-ITM illiquidity.
+    P5 Institutional Option Strike Selector (Intrinsic-Efficient 0.58-0.72Δ Mild-ITM + DTE<=5 Roll + Debit Spread):
+      - P5.1: Prefers ITM-1 (~0.60-0.70Δ); when ITM-1 has low intrinsic floor (BSM Δ < 0.58) and ITM-2 stays
+              inside the liquid [0.58, 0.72]Δ sweet spot, steps to ITM-2 to boost Intrinsic % & cut Theta/Vega bleed.
       - P5.5: Auto-rolls stock options to Next-Month Expiry when DTE <= 5 days (if next_expiry exists).
-      - P5.3: Builds companion Vertical Debit Spread (Buy ITM-1 / Sell OTM at T1) for elevated IV regimes.
-      - Honors explicit user-selected expiry_choice (current / next / next2 / monthly / YYYY-MM-DD) when provided.
+      - P5.3: Builds companion Vertical Debit Spread (Buy ITM / Sell OTM at T1) for elevated IV or heavy extrinsic burden.
+      - Computes exact Intrinsic vs Extrinsic Value breakdown & Extrinsic-to-ATR Burden (live LTP or BSM theory).
     """
     if not isinstance(target, dict) or spot_px <= 0.0:
         return None
@@ -1087,18 +1090,49 @@ def select_atm_option_strike(
     dte_active = _calc_dte_days(exp, ref_sess)
     atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot_px))
     pick_idx = atm_idx
+    itm_steps = 0
     if prefer_itm1:
         if side == "LONG" and atm_idx > 0:
             pick_idx = atm_idx - 1
+            itm_steps = 1
         elif side == "SHORT" and atm_idx + 1 < len(strikes):
             pick_idx = atm_idx + 1
+            itm_steps = 1
+
+    # Intrinsic-Efficiency Step-Up (strictly inside the liquid [0.58, 0.72] BSM Delta sweet spot):
+    # If ITM-1 has low intrinsic floor (BSM Δ < 0.58 on higher DTE / narrow strike step) and ITM-2 stays
+    # within 0.58..0.72Δ (liquid mild-ITM, never illiquid deep ITM), prefer ITM-2 for higher Intrinsic %.
+    t_years = max(float(dte_active), 0.5) / 365.0
+    atr_pct_est = (spot_atr14 / max(spot_px, EPS)) * 100.0 if spot_atr14 > 0.0 else 2.2
+    rv_ann_est = underlying_annualized_rv(atr_pct_est)
+    if prefer_itm1 and itm_steps == 1 and spot_atr14 > 0.0:
+        g1 = bsm_option_price_greeks(spot_px, strikes[pick_idx], t_years, rv_ann_est, opt_type, r=NSE_RISK_FREE_RATE)
+        idx2 = (pick_idx - 1) if side == "LONG" else (pick_idx + 1)
+        if g1["abs_delta"] < 0.58 and 0 <= idx2 < len(strikes):
+            g2 = bsm_option_price_greeks(spot_px, strikes[idx2], t_years, rv_ann_est, opt_type, r=NSE_RISK_FREE_RATE)
+            if g1["abs_delta"] < g2["abs_delta"] <= 0.72:
+                pick_idx = idx2
+                itm_steps = 2
+
     k = strikes[pick_idx]
     k_str = f"{int(k)}" if abs(k - round(k)) < 1e-6 else f"{k:.2f}"
     exp_lot_sz = int(((target.get("expiry_map") or {}).get(exp) or {}).get("lot_size") or 0)
     lot_sz = int(exp_lot_sz or target.get("lot_size") or 0)
-    is_itm1 = (pick_idx != atm_idx) if prefer_itm1 else False
-    est_delta = 0.64 if is_itm1 else 0.50
+    g_pick = bsm_option_price_greeks(spot_px, k, t_years, rv_ann_est, opt_type, r=NSE_RISK_FREE_RATE)
+    est_delta = round(float(g_pick["abs_delta"]), 2) if spot_atr14 > 0.0 else (0.64 if itm_steps >= 1 else 0.50)
+    mon_lbl = f"ITM-{itm_steps}" if itm_steps >= 1 else "ATM"
     opt_key = str(key_map.get(k) or "")
+
+    ie = compute_intrinsic_extrinsic_metrics(
+        spot_px=spot_px,
+        strike_px=k,
+        opt_type=opt_type,
+        opt_ltp=opt_ltp,
+        daily_atr14=spot_atr14,
+        bsm_abs_delta=est_delta,
+        dte_days=dte_active,
+        iv_ann=rv_ann_est,
+    )
 
     # Companion OTM short leg for P5.3 Vertical Debit Spread (placed near T1 or +2 strikes OTM)
     if target_1_px > 0.0:
@@ -1116,6 +1150,7 @@ def select_atm_option_strike(
         if short_k != k
         else ""
     )
+    use_spread = bool((high_iv_mode or ie["high_extrinsic_burden"]) and spread_contract)
     return {
         "contract": f"{target['symbol']} {k_str} {opt_type} ({exp})",
         "strike": k,
@@ -1124,12 +1159,21 @@ def select_atm_option_strike(
         "dte": dte_active,
         "rolled_next_month": rolled_next,
         "lot_size": lot_sz,
-        "moneyness": "ITM-1" if is_itm1 else "ATM",
+        "moneyness": mon_lbl,
         "est_delta": est_delta,
         "opt_key": opt_key,
         "short_leg_strike": short_k,
         "debit_spread_contract": spread_contract,
-        "use_debit_spread": bool(high_iv_mode and spread_contract),
+        "use_debit_spread": use_spread,
+        "intrinsic_val": ie["intrinsic_val"],
+        "extrinsic_val": ie["extrinsic_val"],
+        "intrinsic_pct": ie["intrinsic_pct"],
+        "extrinsic_pct": ie["extrinsic_pct"],
+        "extrinsic_atr_burden": ie["extrinsic_atr_burden"],
+        "breakeven_px": ie["breakeven_px"],
+        "opt_px_used": ie["opt_px_used"],
+        "intrinsic_theoretical": ie["is_theoretical"],
+        "high_extrinsic_burden": ie["high_extrinsic_burden"],
     }
 
 
@@ -2379,8 +2423,10 @@ def evaluate_9pillar_scorecard(
                 else f"{_mon_s} (~{_est_d:.2f}Δ)"
             )
         else:
-            s5_1 = (_mon_s == "ITM-1") or (_est_d >= 0.60)
-            s5_1_det = f"{_mon_s} (~{_est_d or 0.5:.2f}Δ)"
+            s5_1 = (_mon_s in ("ITM-1", "ITM-2")) or (0.58 <= _est_d <= 0.75)
+            _intr_p = strike_info.get("intrinsic_pct")
+            _intr_s = f" · {_intr_p:.0f}% Intr" if _intr_p is not None else ""
+            s5_1_det = f"{_mon_s} (~{_est_d or 0.5:.2f}Δ{_intr_s})"
         # S5.2 Live Bid-Ask Spread <= 1.25% & Liquidity Guard
         if isinstance(opt_quote, dict) and float(opt_quote.get("opt_ltp") or 0.0) > 0.0:
             sp_raw = opt_quote.get("opt_spread_pct")
@@ -3043,13 +3089,21 @@ def pillar_cascade_sort_key(
     if row.get("is_option_strike"):
         si_k = row.get("strike_info") or {}
         b_del = abs(float(si_k.get("bsm_delta") or si_k.get("est_delta") or 0.50))
+        intr_pct = float(si_k.get("intrinsic_pct") if si_k.get("intrinsic_pct") is not None else 0.0)
+        intr_val = float(si_k.get("intrinsic_val") if si_k.get("intrinsic_val") is not None else 0.0)
+        # Intrinsic-Efficiency Preference strictly inside the liquid [0.55, 0.75] BSM Delta sweet spot:
+        # Never drifts into illiquid deep-ITM (>0.75Δ) or pure-air OTM (<0.55Δ), while preferring higher
+        # Intrinsic % (less Theta decay / IV crush) among liquid ITM strikes that tie in the Pillar Cascade!
+        in_liquid_itm = (0.55 <= b_del <= 0.75) and (intr_val > 0.0 or intr_pct > 0.0)
         return (
             tier_bkt,
             gate_fail,
             *cascade_vec,
             -p_good,
             -p_tot,
-            round(abs(b_del - 0.62), 4),
+            0 if in_liquid_itm else 1,
+            -round(intr_pct, 1) if in_liquid_itm else 0.0,
+            round(abs(b_del - 0.65), 4),
             -float(row.get("turnover_cr") or 0.0),
             abs(int(row.get("strike_offset") or 0)),
             str(row.get("symbol") or ""),
@@ -4144,13 +4198,16 @@ def evaluate_symbol_session(
             actual_cap_risk_pct = round((risk_inr / max(float(capital or 1.0), EPS)) * 100.0, 2)
             qty_label = f"{lots} Lot ({lots * lot_sz} qty) · ~Rs.{risk_inr:,} ({actual_cap_risk_pct:.2f}%)"
     elif mode in ("STOCK_FNO", "INDEX_OPTIONS") and target_meta:
+        _oq_ltp = float(opt_quote.get("opt_ltp") or 0.0) if isinstance(opt_quote, dict) else 0.0
         strike_info = select_atm_option_strike(
-            target_meta, side, entry_px,
+            target_meta, side, ltp if ltp > 0.0 else entry_px,
             prefer_itm1=(strat != "classic"),
             ref_sess=target_sess,
             target_1_px=tgt_1,
             high_iv_mode=high_iv_mode,
             expiry_choice=expiry_choice,
+            spot_atr14=daily_atr14,
+            opt_ltp=_oq_ltp,
         )
         if strike_info and strike_info["lot_size"] > 0:
             per_lot_risk = max(1.0, risk_dist * strike_info["est_delta"] * strike_info["lot_size"])
@@ -4697,6 +4754,57 @@ def elder_triple_screen_allows_underlying(underlying_eval, regime_ctx=None, min_
     return True, "Elder Screen 1 & Underlying Qualified"
 
 
+def compute_intrinsic_extrinsic_metrics(
+    spot_px: float,
+    strike_px: float,
+    opt_type: str,
+    opt_ltp: float = 0.0,
+    daily_atr14: float = 0.0,
+    bsm_abs_delta: float = 0.0,
+    dte_days: int = 15,
+    iv_ann: float = 0.20,
+):
+    """
+    Exact Intrinsic vs Extrinsic (Time + Volatility) Value Decomposition & Extrinsic-to-ATR Burden:
+      - Intrinsic Value = max(0, Spot - K) for CE | max(0, K - Spot) for PE (real equity-like floor).
+      - Extrinsic Value = max(0, Premium - Intrinsic) (Theta + Vega exposure that decays/crushes).
+      - Intrinsic %     = Intrinsic / Premium * 100.
+      - Extrinsic Burden= Extrinsic / Daily_ATR14 (how many full daily ATRs of air you are paying).
+      - Uses actual live/historical opt_ltp when > 0; falls back cleanly to BSM theoretical price offline.
+    """
+    ot = str(opt_type or "CE").upper()
+    s_px = max(float(spot_px or 0.0), 0.0)
+    k_px = max(float(strike_px or 0.0), 0.0)
+    intr = max(0.0, s_px - k_px) if ot == "CE" else max(0.0, k_px - s_px)
+
+    is_theo = False
+    px = float(opt_ltp or 0.0)
+    if px <= 0.0 and s_px > 0.0 and k_px > 0.0:
+        t_yr = max(float(dte_days or 1), 0.5) / 365.0
+        sig = max(0.06, min(1.50, float(iv_ann or 0.20)))
+        px = float(bsm_option_price_greeks(s_px, k_px, t_yr, sig, ot, r=NSE_RISK_FREE_RATE)["price"])
+        is_theo = True
+    px = max(px, intr, 0.05)
+
+    extr = max(0.0, px - intr)
+    intr_pct = round((intr / max(px, EPS)) * 100.0, 1)
+    extr_pct = round(max(0.0, 100.0 - intr_pct), 1)
+    be_px = round(k_px + px, 2) if ot == "CE" else round(max(0.0, k_px - px), 2)
+    extr_atr = round(extr / max(float(daily_atr14 or 0.0), EPS), 2) if float(daily_atr14 or 0.0) > 0.0 else 0.0
+    high_extr = bool(extr_atr >= 1.50 and intr_pct < 25.0)
+    return {
+        "intrinsic_val": round(intr, 2),
+        "extrinsic_val": round(extr, 2),
+        "intrinsic_pct": intr_pct,
+        "extrinsic_pct": extr_pct,
+        "extrinsic_atr_burden": extr_atr,
+        "breakeven_px": be_px,
+        "opt_px_used": round(px, 2),
+        "is_theoretical": is_theo,
+        "high_extrinsic_burden": high_extr,
+    }
+
+
 def evaluate_index_option_strike(
     underlying_eval,
     option_strike_meta,
@@ -4780,7 +4888,19 @@ def evaluate_index_option_strike(
     bsm_theta = float(greeks["theta_day"])
     vrp_ratio = (iv_ann / max(rv_ann, EPS)) if iv_ann is not None else 1.0
 
-    # Update strike_info with exact BSM Greeks & VRP Debit Spread trigger (Natenberg / Sinclair)
+    # Exact Intrinsic vs Extrinsic Value Decomposition & Extrinsic-to-ATR Burden (using real option LTP)
+    ie = compute_intrinsic_extrinsic_metrics(
+        spot_px=u_spot_px,
+        strike_px=k_val,
+        opt_type=otype,
+        opt_ltp=opt_ltp,
+        daily_atr14=u_atr14,
+        bsm_abs_delta=bsm_abs_delta,
+        dte_days=dte_val,
+        iv_ann=iv_for_greeks,
+    )
+
+    # Update strike_info with exact BSM Greeks, Intrinsic/Extrinsic breakdown & VRP/Extrinsic Debit Spread trigger
     strike_info["est_delta"] = round(bsm_abs_delta, 2)
     strike_info["bsm_delta"] = round(bsm_delta, 3)
     strike_info["bsm_gamma"] = round(bsm_gamma, 6)
@@ -4789,7 +4909,16 @@ def evaluate_index_option_strike(
     strike_info["bsm_iv_pct"] = round(iv_ann * 100.0, 1) if iv_ann is not None else None
     strike_info["underlying_rv_pct"] = round(rv_ann * 100.0, 1)
     strike_info["vrp_ratio"] = round(vrp_ratio, 2)
-    elevated_iv = (iv_ann is not None and vrp_ratio > 1.25) or (u_atr_pct >= 1.8)
+    strike_info["intrinsic_val"] = ie["intrinsic_val"]
+    strike_info["extrinsic_val"] = ie["extrinsic_val"]
+    strike_info["intrinsic_pct"] = ie["intrinsic_pct"]
+    strike_info["extrinsic_pct"] = ie["extrinsic_pct"]
+    strike_info["extrinsic_atr_burden"] = ie["extrinsic_atr_burden"]
+    strike_info["breakeven_px"] = ie["breakeven_px"]
+    strike_info["opt_px_used"] = ie["opt_px_used"]
+    strike_info["intrinsic_theoretical"] = False
+    strike_info["high_extrinsic_burden"] = ie["high_extrinsic_burden"]
+    elevated_iv = (iv_ann is not None and vrp_ratio > 1.25) or (u_atr_pct >= 1.8) or ie["high_extrinsic_burden"]
     if elevated_iv and strike_info.get("debit_spread_contract"):
         strike_info["use_debit_spread"] = True
 
@@ -4885,15 +5014,16 @@ def evaluate_index_option_strike(
     p9 = _clone_pillar(9)
     p10 = _clone_pillar(10) if 10 in u_pmap else None
 
-    # PILLAR 5: Black-Scholes-Merton & Natenberg/Sinclair Option Execution [0..5]
+    # PILLAR 5: Black-Scholes-Merton, Intrinsic Efficiency & Natenberg/Sinclair Option Execution [0..5]
     mon_s = str(strike_info.get("moneyness") or "ATM")
+    intr_tag = f" · {ie['intrinsic_pct']:.0f}% Intr (₹{ie['intrinsic_val']:.0f})"
     s5_1 = (0.52 <= bsm_abs_delta <= 0.75)
     if bsm_abs_delta > 0.75:
-        s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ · Deep ITM)"
+        s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ · Deep ITM{intr_tag})"
     elif bsm_abs_delta < 0.52:
-        s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ · High Theta)"
+        s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ · High Theta{intr_tag})"
     else:
-        s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ)"
+        s5_1_det = f"{mon_s} (BSM {bsm_abs_delta:.2f}Δ{intr_tag})"
 
     if has_live_q:
         sp_raw = opt_quote.get("opt_spread_pct")
@@ -4908,11 +5038,12 @@ def evaluate_index_option_strike(
         s5_2_det = f"Opt Flow ₹{opt_turn_cr:.1f}Cr" if s5_2 else f"Thin Opt Flow ₹{opt_turn_cr:.1f}Cr (<₹10Cr)"
 
     s5_3 = (not elevated_iv) or bool(strike_info.get("use_debit_spread"))
+    extr_tag = f" · Extr {ie['extrinsic_atr_burden']:.2f}x ATR" if ie["extrinsic_atr_burden"] > 0.0 else ""
     if iv_ann is not None:
-        iv_lbl = f"IV {iv_ann*100:.1f}% vs RV {rv_ann*100:.1f}% ({vrp_ratio:.2f}x)"
-        s5_3_det = f"Spread Guard · {iv_lbl}" if strike_info.get("use_debit_spread") else (iv_lbl if s5_3 else f"IV Crush Risk · {iv_lbl}")
+        iv_lbl = f"IV {iv_ann*100:.1f}% vs RV {rv_ann*100:.1f}% ({vrp_ratio:.2f}x){extr_tag}"
+        s5_3_det = f"Spread Guard · {iv_lbl}" if strike_info.get("use_debit_spread") else (iv_lbl if s5_3 else f"IV/Extr Risk · {iv_lbl}")
     else:
-        s5_3_det = "Debit Spread Guard" if strike_info.get("use_debit_spread") else f"Intrinsic / RV {rv_ann*100:.1f}%"
+        s5_3_det = f"Debit Spread Guard{extr_tag}" if strike_info.get("use_debit_spread") else f"Intrinsic {ie['intrinsic_pct']:.0f}% / RV {rv_ann*100:.1f}%{extr_tag}"
 
     wall_side = "LONG" if otype == "CE" else "SHORT"
     if isinstance(deriv_ctx, dict) and deriv_ctx.get("live"):
@@ -5028,6 +5159,12 @@ def evaluate_index_option_strike(
         "bsm_iv_pct": strike_info.get("bsm_iv_pct"),
         "underlying_rv_pct": strike_info.get("underlying_rv_pct"),
         "vrp_ratio": strike_info.get("vrp_ratio"),
+        "intrinsic_val": strike_info.get("intrinsic_val"),
+        "extrinsic_val": strike_info.get("extrinsic_val"),
+        "intrinsic_pct": strike_info.get("intrinsic_pct"),
+        "extrinsic_pct": strike_info.get("extrinsic_pct"),
+        "extrinsic_atr_burden": strike_info.get("extrinsic_atr_burden"),
+        "breakeven_px": strike_info.get("breakeven_px"),
     })
     return out_row
 
@@ -5767,6 +5904,22 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
                         f"SessRV {cs_r.get('cum_rvol', 0):.1f}x · Turn/ADV {cs_r.get('turn_adv_ratio', 0):.2f}x"
                     )
                 print(f"       Broken: {brk_txt}")
+            si_c = r.get("strike_info") or {}
+            if si_c.get("intrinsic_val") is not None and float(si_c.get("opt_px_used") or 0.0) > 0.0:
+                _iv = float(si_c.get("intrinsic_val") or 0.0)
+                _ev = float(si_c.get("extrinsic_val") or 0.0)
+                _ip = float(si_c.get("intrinsic_pct") or 0.0)
+                _ea = float(si_c.get("extrinsic_atr_burden") or 0.0)
+                _be = float(si_c.get("breakeven_px") or 0.0)
+                _iv_s = f"{_iv:,.1f}" if _iv >= 100.0 else f"{_iv:.2f}"
+                _ev_s = f"{_ev:,.1f}" if _ev >= 100.0 else f"{_ev:.2f}"
+                _ea_s = f" ({_ea:.2f}x ATR)" if _ea > 0.0 else ""
+                _be_s = f" · BE {_be:,.1f}" if _be >= 1000.0 else (f" · BE {_be:.2f}" if _be > 0.0 else "")
+                _th_s = " [~BSM]" if si_c.get("intrinsic_theoretical") else ""
+                _hb_s = " [HIGH EXTRINSIC]" if si_c.get("high_extrinsic_burden") else ""
+                print(
+                    f"       Value: Intr ₹{_iv_s} ({_ip:.1f}%) · Extr ₹{_ev_s}{_ea_s}{_be_s}{_th_s}{_hb_s}"
+                )
             uoa = r.get("uoa_ctx")
             if isinstance(uoa, dict) and uoa.get("has_data"):
                 iv_s = f" · BSM ΔIV {uoa['iv_shift_pct']:+.1f}pp" if uoa.get("iv_shift_pct") is not None else ""
@@ -6037,7 +6190,29 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 
         spread_hint = ""
         if si.get("use_debit_spread") and si.get("debit_spread_contract"):
-            spread_hint = f"<div style='font-size:9.8px;color:#c084fc;margin-top:2px;line-height:1.25;word-wrap:break-word;'>High-IV {html_lib.escape(si['debit_spread_contract'])}</div>"
+            sp_pref = "High-Extr/IV " if si.get("high_extrinsic_burden") else "High-IV "
+            spread_hint = f"<div style='font-size:9.8px;color:#c084fc;margin-top:2px;line-height:1.25;word-wrap:break-word;'>{sp_pref}{html_lib.escape(si['debit_spread_contract'])}</div>"
+
+        intr_line = ""
+        if si.get("intrinsic_val") is not None and float(si.get("opt_px_used") or 0.0) > 0.0:
+            _iv = float(si.get("intrinsic_val") or 0.0)
+            _ev = float(si.get("extrinsic_val") or 0.0)
+            _ip = float(si.get("intrinsic_pct") or 0.0)
+            _ea = float(si.get("extrinsic_atr_burden") or 0.0)
+            _be = float(si.get("breakeven_px") or 0.0)
+            _iv_s = f"{_iv:,.1f}" if _iv >= 100.0 else f"{_iv:.2f}"
+            _ev_s = f"{_ev:,.1f}" if _ev >= 100.0 else f"{_ev:.2f}"
+            _ea_s = f" ({_ea:.2f}x ATR)" if _ea > 0.0 else ""
+            _be_s = f" · BE {_be:,.1f}" if _be >= 1000.0 else (f" · BE {_be:.2f}" if _be > 0.0 else "")
+            _th_s = " ~BSM" if si.get("intrinsic_theoretical") else ""
+            _ie_col = (
+                "#fbbf24" if si.get("high_extrinsic_burden")
+                else ("#34d399" if _ip >= 30.0 else ("#38bdf8" if _iv > 0.0 else "#94a3b8"))
+            )
+            intr_line = (
+                f"<div style='font-size:9.5px;color:{_ie_col};margin-top:2px;line-height:1.25;'>"
+                f"Intr <b>₹{_iv_s}</b> ({_ip:.1f}%) · Extr ₹{_ev_s}{_ea_s}{_be_s}{_th_s}</div>"
+            )
 
         oq = r.get("opt_quote")
         if isinstance(oq, dict) and oq.get("opt_ltp", 0) > 0:
@@ -6101,7 +6276,8 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             if (not is_pending and r.get("chandelier_sl", 0) > 0)
             else "<div style='font-size:9.8px;color:#94a3b8;margin-top:2px;'>Trail: Post-Entry · 50/30/20%</div>"
         )
-        strike_box_lbl = "Option Strike · Expiry &amp; Qty" if is_opt_s else "ITM-1 Strike &amp; Qty"
+        _mon_hdr = html_lib.escape(str(si.get("moneyness") or "ITM-1"))
+        strike_box_lbl = "Option Strike · Expiry &amp; Qty" if is_opt_s else f"{_mon_hdr} Strike &amp; Qty"
         sl_box_lbl = "Option Premium SL" if is_opt_s else "Anti-Wick Stop-Loss"
 
         pillar_body_html, verdict_pill = _ten_pillar_block(r)
@@ -6145,7 +6321,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"<div style='font-size:8.8px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;'>{strike_box_lbl}</div>"
             f"<div class='s7-strong' style='font-size:11.5px;font-weight:700;color:#f8fafc;margin-top:2px;line-height:1.25;'>{html_lib.escape(stk_name)}</div>"
             f"<div style='font-size:9.8px;color:#cbd5e1;font-weight:600;margin-top:1px;line-height:1.25;'>{html_lib.escape(meta_strike)}</div>"
-            f"{oq_line}{uoa_line}{spread_hint}"
+            f"{intr_line}{oq_line}{uoa_line}{spread_hint}"
             f"<div style='font-size:9.8px;color:#cbd5e1;margin-top:2px;line-height:1.25;'>{html_lib.escape(r['qty_label'])}</div>"
             f"</td>"
             f"<td width='50%' valign='top' bgcolor='{cell_bg}' class='s7-cell' "
@@ -6637,12 +6813,22 @@ def send_rvol_email(selected, total_scanned: int, mode: str, snap_label: str, or
         lines.append(title)
         for idx_i, r in enumerate(rows_l, 1):
             uid = _row_uid(r)
-            stk = r["strike_info"]["contract"] if r.get("strike_info") else "CASH"
+            si_p = r.get("strike_info") or {}
+            stk = si_p.get("contract") or "CASH"
             b_flag = "★BOTH " if uid in dual["both_keys"] else ""
+            ie_txt = ""
+            if si_p.get("intrinsic_val") is not None and float(si_p.get("opt_px_used") or 0.0) > 0.0:
+                _iv = float(si_p.get("intrinsic_val") or 0.0)
+                _ev = float(si_p.get("extrinsic_val") or 0.0)
+                _ip = float(si_p.get("intrinsic_pct") or 0.0)
+                _ea = float(si_p.get("extrinsic_atr_burden") or 0.0)
+                _ea_s = f" ({_ea:.2f}x ATR)" if _ea > 0.0 else ""
+                _th_s = " ~BSM" if si_p.get("intrinsic_theoretical") else ""
+                ie_txt = f" | Intr Rs.{_iv:.1f} ({_ip:.1f}%) · Extr Rs.{_ev:.1f}{_ea_s}{_th_s}"
             lines.append(
                 f"  #{idx_i} {b_flag}{r['symbol']} ({r['rvol']:.1f}x) {r['action_label']} | "
                 f"Pillars {r.get('pillars_good_10', 0)}/10 · Score {r.get('pillar_total_50', 0)}/50 | "
-                f"[{r['status']}] {stk} | Ent {r['entry_px']:.2f} | LTP {r['ltp']:.2f} | SL {r['spot_sl']:.2f}"
+                f"[{r['status']}] {stk}{ie_txt} | Ent {r['entry_px']:.2f} | LTP {r['ltp']:.2f} | SL {r['spot_sl']:.2f}"
             )
 
     _append_plain_list(f"LIST 1 — TOP {k} BY EMPIRICAL PILLAR CASCADE ({PILLAR_CASCADE_LABEL}):", dual["by_pillars"])
@@ -7169,6 +7355,32 @@ def run_live_scan(args):
                     cutoff_min=cut_m_uoa,
                     lookback_days=uoa_lookback,
                 )
+                # Hydrate STOCK_FNO Intrinsic/Extrinsic breakdown with actual option LTP from fetched 1m candles if live quote was absent
+                if si.get("intrinsic_theoretical") and si.get("opt_key"):
+                    _ob = opt_bars_cache.get(si["opt_key"]) or []
+                    _day_ob = [b for b in _ob if b.get("sess") == use_sess and float(b.get("c") or 0.0) > 0.0]
+                    if _day_ob:
+                        _real_opt_ltp = float(_day_ob[-1]["c"])
+                        _ie_real = compute_intrinsic_extrinsic_metrics(
+                            spot_px=float(row.get("ltp") or 0.0),
+                            strike_px=float(si.get("strike") or 0.0),
+                            opt_type=str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE")),
+                            opt_ltp=_real_opt_ltp,
+                            daily_atr14=float(row.get("daily_atr14") or 0.0),
+                            bsm_abs_delta=float(si.get("est_delta") or 0.64),
+                            dte_days=int(si.get("dte") or 15),
+                        )
+                        si["intrinsic_val"] = _ie_real["intrinsic_val"]
+                        si["extrinsic_val"] = _ie_real["extrinsic_val"]
+                        si["intrinsic_pct"] = _ie_real["intrinsic_pct"]
+                        si["extrinsic_pct"] = _ie_real["extrinsic_pct"]
+                        si["extrinsic_atr_burden"] = _ie_real["extrinsic_atr_burden"]
+                        si["breakeven_px"] = _ie_real["breakeven_px"]
+                        si["opt_px_used"] = _ie_real["opt_px_used"]
+                        si["intrinsic_theoretical"] = False
+                        si["high_extrinsic_burden"] = _ie_real["high_extrinsic_burden"]
+                        if _ie_real["high_extrinsic_burden"] and si.get("debit_spread_contract"):
+                            si["use_debit_spread"] = True
 
             selected, uoa_meta = apply_uoa_entry_filter(selected, enforce_filter=True)
             if uoa_meta.get("all_missing_bypass"):
