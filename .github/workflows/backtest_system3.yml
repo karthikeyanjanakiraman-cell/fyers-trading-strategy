@@ -1,4 +1,4 @@
-name: System 3.0 Historical Backtest
+name: System 7 v3 Historical Backtest
 
 on:
   workflow_dispatch:
@@ -6,18 +6,15 @@ on:
       trading_mode:
         description: 'Trading Universe'
         required: true
-        default: 'INDEX_OPTIONS'
+        default: 'BOTH (STOCK_FNO & INDEX_OPTIONS)'
         type: choice
         options:
           - 'BOTH (STOCK_FNO & INDEX_OPTIONS)'
-          - 'BOTH SWING (SWING_FNO & SWING_INDEX)'
-          - INDEX_OPTIONS
           - STOCK_FNO
-          - SWING_INDEX
-          - SWING_FNO
+          - INDEX_OPTIONS
           - CASH_EQUITY
       start_date:
-        description: 'Start Date (YYYY-MM-DD, optional - defaults to 7 days before end_date)'
+        description: 'Start Date (YYYY-MM-DD, optional - defaults to 10 days before end_date)'
         required: false
         default: ''
         type: string
@@ -26,23 +23,43 @@ on:
         required: false
         default: ''
         type: string
+      scan_time:
+        description: 'Causal Scan Snapshot Time (HH:MM IST) - Defaults to 10:00'
+        required: false
+        default: '10:00'
+        type: string
       eod_time:
-        description: 'Daily Cutoff Time (HH:MM) - Defaults to 15:30'
+        description: 'Forward EOD Cutoff Time (HH:MM IST) - Defaults to 15:30'
         required: false
         default: '15:30'
         type: string
+      list_filter:
+        description: 'Dual Top-5 List Filter'
+        required: true
+        default: 'list1'
+        type: choice
+        options:
+          - list1
+          - both
+          - list2
+          - combined
       win_r:
-        description: 'Minimum R-Multiple for Win (default: 0.10)'
+        description: 'Minimum Net R-Multiple for Win (default: 0.10)'
         required: false
         default: '0.10'
         type: string
       expiry:
-        description: 'Option Expiry (CURRENT, NEXT1, NEXT2, MONTHLY, NEXT_MONTHLY, or YYYY-MM-DD)'
+        description: 'Option Expiry (current, next, next2, monthly, or YYYY-MM-DD)'
         required: false
-        default: 'CURRENT'
+        default: 'current'
         type: string
+      uoa_filter:
+        description: 'Enable 14d UOA Option-Chain Filter & Real 1m Option Replay (STOCK_FNO)'
+        required: false
+        default: true
+        type: boolean
       track_symbol:
-        description: 'Optional Tracking Symbol (Manual Fallback)'
+        description: 'Optional Symbol Filter (e.g. BANKNIFTY or NYKAA,BPCL)'
         required: false
         default: ''
         type: string
@@ -50,6 +67,7 @@ on:
 jobs:
   run_backtest:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Code Repository
@@ -64,16 +82,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-backtest-v1
+          key: ${{ runner.os }}-pip-system7-backtest-v1
           restore-keys: |
-            ${{ runner.os }}-pip-backtest-
+            ${{ runner.os }}-pip-system7-backtest-
 
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pandas requests
+          pip install requests
 
-      - name: Execute Historical Backtest
+      - name: Execute System 7 v3 Historical Backtest
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
@@ -81,16 +99,19 @@ jobs:
           INPUT_MODE: ${{ inputs.trading_mode }}
           PARAM_START_DATE: ${{ inputs.start_date }}
           PARAM_END_DATE: ${{ inputs.end_date }}
+          PARAM_SCAN_TIME: ${{ inputs.scan_time }}
           PARAM_EOD_TIME: ${{ inputs.eod_time }}
+          PARAM_LIST_FILTER: ${{ inputs.list_filter }}
           PARAM_WIN_R: ${{ inputs.win_r }}
           PARAM_EXPIRY: ${{ inputs.expiry }}
+          PARAM_UOA_FILTER: ${{ inputs.uoa_filter }}
           PARAM_TRACK: ${{ inputs.track_symbol }}
         run: |
+          set -euo pipefail
+
           # 1. Determine modes to run
           if [ -z "$INPUT_MODE" ] || [ "$INPUT_MODE" = "BOTH (STOCK_FNO & INDEX_OPTIONS)" ]; then
-            MODES=("INDEX_OPTIONS" "STOCK_FNO")
-          elif [ "$INPUT_MODE" = "BOTH SWING (SWING_FNO & SWING_INDEX)" ]; then
-            MODES=("SWING_INDEX" "SWING_FNO")
+            MODES=("STOCK_FNO" "INDEX_OPTIONS")
           else
             MODES=("$INPUT_MODE")
           fi
@@ -106,8 +127,16 @@ jobs:
             EXTRA_ARGS+=("--end-date" "$PARAM_END_DATE")
           fi
 
+          if [ -n "$PARAM_SCAN_TIME" ]; then
+            EXTRA_ARGS+=("--scan-time" "$PARAM_SCAN_TIME")
+          fi
+
           if [ -n "$PARAM_EOD_TIME" ]; then
             EXTRA_ARGS+=("--eod-time" "$PARAM_EOD_TIME")
+          fi
+
+          if [ -n "$PARAM_LIST_FILTER" ]; then
+            EXTRA_ARGS+=("--list-filter" "$PARAM_LIST_FILTER")
           fi
 
           if [ -n "$PARAM_WIN_R" ]; then
@@ -118,29 +147,46 @@ jobs:
             EXTRA_ARGS+=("--expiry" "$PARAM_EXPIRY")
           fi
 
-          if [ -n "$SECRET_TRACK" ]; then
-            EXTRA_ARGS+=("--track" "$SECRET_TRACK")
-          elif [ -n "$PARAM_TRACK" ]; then
-            EXTRA_ARGS+=("--track" "$PARAM_TRACK")
+          if [ "$PARAM_UOA_FILTER" = "false" ]; then
+            EXTRA_ARGS+=("--no-uoa-filter")
+          else
+            EXTRA_ARGS+=("--uoa-filter")
           fi
 
-          # 3. Iterate sequentially
+          if [ -n "$PARAM_TRACK" ]; then
+            EXTRA_ARGS+=("--track" "$PARAM_TRACK")
+          elif [ -n "$SECRET_TRACK" ]; then
+            EXTRA_ARGS+=("--track" "$SECRET_TRACK")
+          fi
+
+          # 3. Iterate sequentially and publish summary to GitHub Actions Step Summary
           for MODE in "${MODES[@]}"; do
             echo "=============================================="
-            echo "Starting Backtest for Mode: $MODE"
+            echo "Starting System 7 v3 Backtest for Mode: $MODE"
             echo "=============================================="
 
-            CSV_FILE="backtest_${MODE}.csv"
-            python -u backtest_system3.py --mode "$MODE" --csv-out "$CSV_FILE" "${EXTRA_ARGS[@]}"
+            CSV_FILE="backtest_system7_${MODE}.csv"
+            LOG_FILE="backtest_system7_${MODE}.log"
+
+            python -u backtest_system7.py --mode "$MODE" --csv-out "$CSV_FILE" "${EXTRA_ARGS[@]}" | tee "$LOG_FILE"
+
+            {
+              echo "## System 7 v3 Backtest — \`$MODE\`"
+              echo '```text'
+              tail -n 80 "$LOG_FILE"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
 
             echo "Finished backtest for $MODE"
-            sleep 5
+            sleep 3
           done
 
-      - name: Upload Backtest Trade CSVs
+      - name: Upload Backtest Trade CSVs & Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: system3-backtest-results
-          path: backtest_*.csv
+          name: system7-backtest-results
+          path: |
+            backtest_system7_*.csv
+            backtest_system7_*.log
           if-no-files-found: ignore
