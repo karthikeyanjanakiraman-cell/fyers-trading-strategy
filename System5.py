@@ -109,7 +109,10 @@ DEFAULT_MAX_SAME_DIR = 3          # P8.2: Max simultaneous same-direction positi
 DEFAULT_KILL_SWITCH_R = -2.5      # P8.3: Daily drawdown kill-switch in R
 DEFAULT_FRICTION_PCT = 0.12       # P9.3: Realistic NSE round-trip spot-equivalent slippage + STT/brokerage %
 DEFAULT_ORB_MIN = 15              # 15m ORB eliminates NSE 09:15-09:20 pre-open clearing whipsaw (5 also supported)
-DEFAULT_MIN_RVOL = 2.0            # >= 2.0x 14-day average volume ("Stocks in Play")
+DEFAULT_MIN_RVOL = 2.0            # >= 2.0x 14-day average volume (classic/cash/System-5 parity floor)
+DEFAULT_SIP_MIN_RVOL = 1.0        # Zarattini, Barbon & Aziz (2024, SSRN 4729284) >= 1.0x Stocks-in-Play floor for Stage-1 STOCK_FNO + UOA discovery
+DEFAULT_UOA_PRE_POOL = 40         # Broad playable candidate pool sent to Stage-2 ±2K UOA (eliminates 15-20 pool starvation)
+DEFAULT_MIN_FNO_ADV_CR = 50.0     # Amihud (2002) / Zarattini-Aziz (2024) min 14d Average Daily Rupee Turnover (Rs.50 Cr/day) for liquid F&O
 DEFAULT_MIN_ATR_PCT = 1.20        # >= 1.2% daily ATR(14)
 DEFAULT_TOP_N = 10                # Top N institutional candidates
 DEFAULT_TOP_LIST_N = 5            # Top N per sorted list (List 1: Pillars /10, List 2: Score /50)
@@ -118,7 +121,8 @@ DEFAULT_EXPIRY_CHOICE = "current" # User-selectable expiry: current, next, next2
 DEFAULT_MAX_REENTRIES = 1         # Max 1 causal re-entry before cutoff
 DEFAULT_TIME_STOP_MIN = 45        # P2.1: Hard time stop (45 min without +0.65R expansion)
 DEFAULT_MAX_NOISE_20 = 0.74       # Korea Quant 20-day Noise Ratio ceiling
-DEFAULT_MAX_GAP_ATR = 0.75        # Hard exhaustion gap cap (>0.75x Daily ATR gap rejected upfront)
+DEFAULT_MAX_GAP_ATR = 0.75        # System-5 parity exhaustion gap cap (0.75x Daily ATR)
+DEFAULT_BREAKAWAY_MAX_GAP_ATR = 1.00 # Crabel (1990) / Bellafiore: gaps > 1.0x Daily ATR are true exhaustion gaps
 DEFAULT_RISK_PCT = 1.0            # Exact 1.0% account risk per trade
 DEFAULT_CAPITAL = 500000.0
 DEFAULT_WORKERS = 12
@@ -337,6 +341,8 @@ def compute_daily_atr_by_session(daily_bars):
     highs = [float(b["h"]) for b in ordered]
     lows = [float(b["l"]) for b in ordered]
     closes = [float(b["c"]) for b in ordered]
+    vols = [float(b.get("v") or 0.0) for b in ordered]
+    day_turns_cr = [(c * v) / 1e7 for c, v in zip(closes, vols)]
     ranges = [max(h - l, EPS) for h, l in zip(highs, lows)]
     atrs = compute_wilder_atr(highs, lows, closes, period=14)
 
@@ -402,6 +408,10 @@ def compute_daily_atr_by_session(daily_bars):
         val_proxy = max(prev_l, poc_proxy - 0.35 * prev_rng)
         vah_proxy = min(prev_h, poc_proxy + 0.35 * prev_rng)
 
+        # Amihud (2002) / Zarattini-Aziz (2024): strictly causal 14-day Average Daily Rupee Turnover (Cr)
+        turn_win = [t for t in day_turns_cr[max(0, idx - 13): idx + 1] if t > 0.0]
+        avg_daily_turn_cr = (sum(turn_win) / float(len(turn_win))) if turn_win else 0.0
+
         return {
             "daily_atr14": round(prev_atr, 2),
             "prev_open": round(prev_o, 2),
@@ -410,6 +420,7 @@ def compute_daily_atr_by_session(daily_bars):
             "prev_low": round(prev_l, 2),
             "prev_range": round(prev_rng, 2),
             "daily_atr_pct": round((prev_atr / max(prev_c, EPS)) * 100.0, 2),
+            "avg_daily_turn_cr": round(avg_daily_turn_cr, 2),
             # Global Quant & Market Profile Context
             "crabel_stretch": round(crabel_stretch, 2),
             "is_nr7": bool(is_nr7),
@@ -1317,8 +1328,10 @@ def build_nifty_benchmark_ctx(bars_1m, daily_ctx=None):
 def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
     """
     P6 Worldwide Market Regime, Cross-Sectional Dispersion & Sector Rotation Engine:
-      - P6.1: 3-State + Rotation Regime via NIFTY Efficiency Ratio (ER) + 218-Stock Volume Breadth
-      - P6.2: Live Sector Pack Ranking (Top-3 Leading & Bottom-3 Lagging NSE Sectors)
+      - P6.1: 3-State + Rotation Regime via NIFTY Efficiency Ratio (ER) + 218-Stock Intraday VWAP Volume Breadth
+              (Dalton Mind Over Markets: separates Overnight Inventory Gap from Intraday Initiative Flow;
+              Brian Shannon Anchored VWAP: intraday tide measured vs session VWAP & open!)
+      - P6.2: Live Sector Pack Ranking (Top-3 Leading & Bottom-3 Lagging NSE Sectors by intraday VWAP strength)
       - P6.4: Cross-Sectional Return Dispersion (σ_XS) to separate Sector-Rotation from Dead Chop
       - P6.5: Per-Sector #1/#2 Leader Ranking (대장주 / 龙头股)
     """
@@ -1329,12 +1342,16 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
     dec = sum(1 for r in valid if float(r.get("day_chg_pct") or 0.0) < 0.0)
     breadth_pct = round((above_vw / float(n_tot)) * 100.0, 1) if n_tot > 0 else 50.0
 
-    # P6.1 Rupee Volume Breadth (Vol-AD)
-    adv_turn = 0.0
+    # P6.1 Intraday VWAP Rupee Volume Breadth (Vol-AD relative to session VWAP, immune to overnight gap distortion!)
+    vwap_adv_turn = 0.0
+    close_adv_turn = 0.0
     tot_turn = 0.0
+    has_vwap_cnt = 0
     chgs = []
     sec_buckets = {}
     for r in valid:
+        ltp_r = float(r.get("ltp") or 0.0)
+        vw_r = float(r.get("vwap") or 0.0)
         chg = float(r.get("day_chg_pct") or 0.0)
         chgs.append(chg)
         t_val = float(r.get("turnover_cr") or 0.0)
@@ -1342,11 +1359,20 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
             t_val = max(1.0, float(r.get("rvol") or 1.0))
         tot_turn += t_val
         if chg > 0.0:
-            adv_turn += t_val
+            close_adv_turn += t_val
+        if vw_r > 0.0:
+            has_vwap_cnt += 1
+            if ltp_r > vw_r:
+                vwap_adv_turn += t_val
+        elif chg > 0.0:
+            vwap_adv_turn += t_val
         sec = str(r.get("sector") or get_stock_sector(r.get("symbol", "")))
         sec_buckets.setdefault(sec, []).append(r)
 
-    vol_breadth_pct = round((adv_turn / max(tot_turn, EPS)) * 100.0, 1) if tot_turn > 0.0 else breadth_pct
+    if tot_turn > 0.0:
+        vol_breadth_pct = round(((vwap_adv_turn if has_vwap_cnt > 0 else close_adv_turn) / max(tot_turn, EPS)) * 100.0, 1)
+    else:
+        vol_breadth_pct = breadth_pct
 
     # P6.4 Cross-Sectional Dispersion (σ_XS)
     if len(chgs) >= 2:
@@ -1356,9 +1382,10 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
     else:
         dispersion_pct = 0.0
 
-    # NIFTY 50 Price, VWAP, ORB & Intraday Efficiency Ratio (ER)
+    # NIFTY 50 Price, VWAP, ORB, Intraday Thrust (Open->Now) & Intraday Efficiency Ratio (ER)
     n_rec = (nifty_ctx or {}).get(target_sess) if isinstance(nifty_ctx, dict) else None
     nifty_chg_pct = 0.0
+    nifty_intra_chg_pct = 0.0
     nifty_vs_vwap = "NEUTRAL"
     nifty_orb_state = "INSIDE"
     nifty_er = 0.0
@@ -1367,8 +1394,10 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
         last_mc = sorted_mcs[-1]
         nc = float(n_rec["bars"][last_mc])
         nvw = float((n_rec.get("vwaps") or {}).get(last_mc) or nc)
-        npc = float(n_rec.get("prev_close") or n_rec.get("open") or nc)
+        nopen = float(n_rec.get("open") or n_rec["bars"][sorted_mcs[0]] or nc)
+        npc = float(n_rec.get("prev_close") or nopen or nc)
         nifty_chg_pct = round(((nc - npc) / max(npc, EPS)) * 100.0, 2)
+        nifty_intra_chg_pct = round(((nc - nopen) / max(nopen, EPS)) * 100.0, 2)
         nifty_vs_vwap = "ABOVE" if nc >= nvw else "BELOW"
         if n_rec.get("orb15_high", 0.0) > 0.0 and nc > n_rec["orb15_high"]:
             nifty_orb_state = "ABOVE_ORB"
@@ -1378,59 +1407,83 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
         nifty_er = compute_kaufman_er(n_closes, period=min(10, max(2, len(n_closes) - 1)))
 
     # P6.2 & P6.5 Live Sector Pack Ranking & Per-Sector #1/#2 Leaders
+    # Uses intraday VWAP-relative strength blended with day change so gap-and-dump sectors never mask true intraday leaders!
+    def _stock_intra_strength(x):
+        xl = float(x.get("ltp") or 0.0)
+        xvw = float(x.get("vwap") or 0.0)
+        xchg = float(x.get("day_chg_pct") or 0.0)
+        xintra = float(x.get("intra_chg_pct")) if x.get("intra_chg_pct") is not None else (
+            ((xl - xvw) / max(xvw, EPS)) * 100.0 if (xl > 0.0 and xvw > 0.0) else xchg
+        )
+        return 0.60 * xintra + 0.40 * xchg
+
     sector_stats = {}
     for sec, srows in sec_buckets.items():
         if sec in ("INDEX", "OTHER") and len(srows) < 2:
             continue
         avg_chg = sum(float(x.get("day_chg_pct") or 0.0) for x in srows) / float(len(srows))
+        avg_strength = sum(_stock_intra_strength(x) for x in srows) / float(len(srows))
+        above_vw_sec = (sum(1 for x in srows if float(x.get("ltp") or 0.0) > float(x.get("vwap") or 0.0)) / float(len(srows))) * 100.0
         green_pct = (sum(1 for x in srows if float(x.get("day_chg_pct") or 0.0) > 0.0) / float(len(srows))) * 100.0
         red_pct = (sum(1 for x in srows if float(x.get("day_chg_pct") or 0.0) < 0.0) / float(len(srows))) * 100.0
         med_rvol = sorted(float(x.get("rvol") or 0.0) for x in srows)[len(srows) // 2]
         long_leaders = [
             x["symbol"] for x in sorted(
                 srows,
-                key=lambda x: (float(x.get("day_chg_pct") or 0.0) * 0.5 + float(x.get("rvol") or 0.0) * 0.5),
+                key=lambda x: (_stock_intra_strength(x) * 0.55 + float(x.get("rvol") or 0.0) * 0.45),
                 reverse=True,
             )[:2]
         ]
         short_leaders = [
             x["symbol"] for x in sorted(
                 srows,
-                key=lambda x: (-float(x.get("day_chg_pct") or 0.0) * 0.5 + float(x.get("rvol") or 0.0) * 0.5),
+                key=lambda x: (-_stock_intra_strength(x) * 0.55 + float(x.get("rvol") or 0.0) * 0.45),
                 reverse=True,
             )[:2]
         ]
         sector_stats[sec] = {
             "count": len(srows),
             "avg_chg_pct": round(avg_chg, 2),
-            "green_pct": round(green_pct, 1),
-            "red_pct": round(red_pct, 1),
+            "avg_intra_strength": round(avg_strength, 2),
+            "above_vwap_pct": round(above_vw_sec, 1),
+            "green_pct": round(max(green_pct, above_vw_sec), 1),
+            "red_pct": round(max(red_pct, 100.0 - above_vw_sec), 1),
             "med_rvol": round(med_rvol, 2),
             "long_leaders": long_leaders,
             "short_leaders": short_leaders,
         }
 
-    ranked_secs = sorted(sector_stats.keys(), key=lambda s: sector_stats[s]["avg_chg_pct"], reverse=True)
+    ranked_secs = sorted(sector_stats.keys(), key=lambda s: sector_stats[s]["avg_intra_strength"], reverse=True)
     top_sectors = ranked_secs[:3]
     bottom_sectors = [s for s in reversed(ranked_secs) if s not in top_sectors][:3]
 
     adv_pct = round((adv / max(float(adv + dec), 1.0)) * 100.0, 1)
+    # Dalton / Shannon Intraday Initiative Trend Detection:
+    # Recognizes both classic positive-day trends AND Gap-Down-Drive-Up / Gap-Up-Drive-Down intraday trends!
+    bull_intraday_drive = (
+        (adv_pct >= 55.0 and nifty_chg_pct >= -0.05)
+        or (breadth_pct >= 68.0 and nifty_orb_state == "ABOVE_ORB")
+        or (breadth_pct >= 65.0 and nifty_intra_chg_pct >= 0.15)
+    )
+    bear_intraday_drive = (
+        (adv_pct <= 45.0 and nifty_chg_pct <= 0.05)
+        or (breadth_pct <= 32.0 and nifty_orb_state == "BELOW_ORB")
+        or (breadth_pct <= 35.0 and nifty_intra_chg_pct <= -0.15)
+    )
     if (
         breadth_pct >= 58.0
-        and adv_pct >= 55.0
         and vol_breadth_pct >= 55.0
         and nifty_vs_vwap == "ABOVE"
-        and nifty_chg_pct >= -0.05
+        and bull_intraday_drive
         and (nifty_er >= 0.35 or breadth_pct >= 68.0)
     ):
         regime_bias = "BULLISH TREND"
         regime_size_mult = 1.0
     elif (
         breadth_pct <= 42.0
-        and adv_pct <= 45.0
         and vol_breadth_pct <= 45.0
         and nifty_vs_vwap == "BELOW"
-        and nifty_chg_pct <= 0.05
+        and bear_intraday_drive
         and (nifty_er >= 0.35 or breadth_pct <= 32.0)
     ):
         regime_bias = "BEARISH TREND"
@@ -1452,6 +1505,7 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
         "adv_pct": adv_pct,
         "dispersion_pct": dispersion_pct,
         "nifty_chg_pct": nifty_chg_pct,
+        "nifty_intra_chg_pct": nifty_intra_chg_pct,
         "nifty_vs_vwap": nifty_vs_vwap,
         "nifty_orb_state": nifty_orb_state,
         "nifty_er": nifty_er,
@@ -2029,6 +2083,7 @@ def evaluate_9pillar_scorecard(
     opt_directional_side: str = "",
     underlying_atr_pct: float = 0.0,
     underlying_eval=None,
+    avg_daily_turn_cr: float = 0.0,
 ):
     """
     Evaluate ALL 10 Worldwide Institutional Pillars × 5 Concrete Solutions (= 50 checks).
@@ -2303,11 +2358,23 @@ def evaluate_9pillar_scorecard(
                 s5_2 = bool(opt_quote.get("liquid_ok", False))
                 s5_2_det = f"No Depth · Vol {int(opt_quote.get('opt_vol') or 0):,} · OI {int(opt_quote.get('opt_oi') or 0):,}"
         else:
-            # Historical/Replay snapshot: require genuine institutional F&O cash turnover (>= Rs. 35 Cr)
-            # instead of granting an automatic RVOL bypass to illiquid mid-caps (e.g. VMM at Rs. 16 Cr)!
-            min_fno_turn = 35.0 if mode == "STOCK_FNO" else 10.0
-            s5_2 = (turnover_cr >= min_fno_turn)
-            s5_2_det = f"Replay Proxy ₹{turnover_cr:.1f}Cr" if s5_2 else f"Low F&O Flow ₹{turnover_cr:.1f}Cr (<₹{min_fno_turn:.0f}Cr)"
+            # Historical/Replay snapshot: institutional F&O cash liquidity guard.
+            # When 14d ADV_INR is available (Amihud 2002 / Admati & Pfleiderer 1988), scale early-morning
+            # turnover floor by elapsed session minutes up to 11:15 IST so liquid stocks at 09:32 are not
+            # falsely penalized while genuinely thin stocks (e.g. Rs.3.9Cr) still fail.
+            if mode == "STOCK_FNO" and avg_daily_turn_cr > 0.0:
+                elapsed_s = max(15, m_close - SESSION_OPEN_MIN)
+                min_fno_turn = min(35.0, max(5.0, 35.0 * (elapsed_s / 120.0)))
+                s5_2 = (avg_daily_turn_cr >= 100.0) and (turnover_cr >= min_fno_turn)
+                s5_2_det = (
+                    f"ADV ₹{avg_daily_turn_cr:.0f}Cr · ₹{turnover_cr:.1f}Cr"
+                    if s5_2
+                    else f"Low F&O Flow ₹{turnover_cr:.1f}Cr (ADV ₹{avg_daily_turn_cr:.0f}Cr)"
+                )
+            else:
+                min_fno_turn = 35.0 if mode == "STOCK_FNO" else 10.0
+                s5_2 = (turnover_cr >= min_fno_turn)
+                s5_2_det = f"Replay Proxy ₹{turnover_cr:.1f}Cr" if s5_2 else f"Low F&O Flow ₹{turnover_cr:.1f}Cr (<₹{min_fno_turn:.0f}Cr)"
         # S5.3 IV-Crush / Vertical Debit Spread Readiness
         if is_option_contract:
             elevated_iv = ((underlying_atr_pct >= 1.8) if underlying_atr_pct > 0.0 else False) or (gap_atr >= 0.55)
@@ -2746,6 +2813,80 @@ def _finalize_9pillar_summary(pillars, eval_time: str, state: str, min_pillar_sc
     }
 
 
+def assess_intraday_playability(row):
+    """
+    Published Institutional Playability & Actionability Gate (Zero Ad-Hoc Tweaking):
+      - Toby Crabel (1990) / Mike Bellafiore (The PlayBook) / Mark Minervini:
+        Daily ATR Exhaustion Cap — an unentered PENDING stock that has ALREADY consumed >= 100%
+        of its 14-day Daily ATR before entry has zero statistical range fuel left ('ATR_EXHAUSTED').
+      - Brian Shannon (Anchored VWAP):
+        An unentered PENDING setup already trading on the wrong side of session VWAP has lost
+        institutional cost-basis defense ('VWAP_BROKEN').
+      - Structural SL Integrity:
+        An unentered PENDING setup whose LTP already breached its initial Stop-Loss is invalid ('SL_BREACHED').
+      - Amihud (2002) / Zarattini, Barbon & Aziz (2024):
+        In STOCK_FNO, exclude sub-institutional thinly traded names (14d ADV < Rs.50 Cr/day or
+        equivalent session turnover run-rate < Rs.50 Cr/day -> 'ILLIQUID_FNO').
+
+    Returns (playable: bool, reason: str, tier: int):
+      tier 0 = Live open position (ACTIVE / IN_TREND)
+      tier 1 = Fresh Coiled PENDING (ATR used <= 85% and not extended opening drive)
+      tier 2 = Stretched WAIT VWAP FLAG PENDING (85% < ATR used < 100% or extended open)
+      tier 3 = Closed trade (TRAIL_EXIT / EOD_EXIT / TIME_VWAP_EXIT / SL_HIT)
+      tier 4 = Disqualified / Unplayable PENDING or EXPIRED
+    """
+    if not isinstance(row, dict):
+        return False, "INVALID", 4
+    if row.get("is_option_strike"):
+        st_opt = str(row.get("status") or "")
+        if st_opt in ("ACTIVE", "IN_TREND"):
+            return True, "LIVE", 0
+        if st_opt == "PENDING":
+            return True, "COILED_READY", 1
+        return False, st_opt or "CLOSED", 3 if st_opt != "EXPIRED" else 4
+
+    st = str(row.get("status") or "")
+    if st in ("ACTIVE", "IN_TREND"):
+        return True, "LIVE", 0
+    if st == "EXPIRED":
+        return False, "EXPIRED", 4
+    if st in ("TRAIL_EXIT", "EOD_EXIT", "TIME_VWAP_EXIT", "STALL_EXIT_10AM", "SL_HIT"):
+        return False, "CLOSED", 3
+
+    # Unentered PENDING setup: enforce published institutional invalidation rules
+    atr_used = float(row.get("atr_used_pct") or 0.0)
+    if atr_used >= 100.0:
+        return False, "ATR_EXHAUSTED", 4
+    if bool(row.get("sl_breached_pending")):
+        return False, "SL_BREACHED", 4
+
+    side = str(row.get("side") or "LONG")
+    ltp = float(row.get("ltp") or 0.0)
+    vwap = float(row.get("vwap") or 0.0)
+    if ltp > 0.0 and vwap > 0.0:
+        if (side == "LONG" and ltp < vwap) or (side == "SHORT" and ltp > vwap):
+            return False, "VWAP_BROKEN", 4
+
+    mode = str(row.get("mode") or "STOCK_FNO")
+    if mode == "STOCK_FNO":
+        adv_cr = float(row.get("avg_daily_turn_cr") or 0.0)
+        turn_cr = float(row.get("turnover_cr") or 0.0)
+        elapsed_m = int(row.get("elapsed_min") or 0)
+        if adv_cr > 0.0:
+            if adv_cr < DEFAULT_MIN_FNO_ADV_CR:
+                return False, "ILLIQUID_FNO", 4
+        elif turn_cr > 0.0 and elapsed_m > 0:
+            # Admati & Pfleiderer (1988) opening-weight conservative run-rate check when daily ADV unavailable
+            min_early_turn = min(25.0, max(5.0, 25.0 * (elapsed_m / 120.0)))
+            if turn_cr < min_early_turn:
+                return False, "ILLIQUID_FNO", 4
+
+    is_stretched = bool(row.get("is_extended_open")) or (atr_used > 85.0)
+    if is_stretched:
+        return True, "EXTENDED_WAIT_FLAG", 2
+    return True, "COILED_READY", 1
+
+
 def apply_portfolio_pillar8_and_rank(
     candidates,
     regime_ctx=None,
@@ -2764,28 +2905,30 @@ def apply_portfolio_pillar8_and_rank(
       - S8.3 Automated 2-Loss / Daily-Drawdown Kill Switch Check
       - S8.4 Equal-Risk 1R Sizing scaled by Regime Multiplier (1.0x Trend / 0.85x Rotation / 0.5x Chop)
       - S8.5 Top-3 Sniper Action Cap (ranks #1..#3 pass; #4+ flagged as Watchlist Overflow)
-    Re-sorts so stocks GOOD across ALL 10 PILLARS (10/10, every pillar >= 4/5) lead the list!
+    Prioritizes Live Open (Tier 0) -> Fresh Coiled PENDING (Tier 1) -> Stretched Flag PENDING (Tier 2),
+    and never lets Unplayable/Exhausted/VWAP-Broken rows steal Sector, Heat, or Sniper slots!
     """
     rows = [dict(r) for r in (candidates or []) if isinstance(r, dict) and r.get("qualified")]
     if not rows:
         return []
 
-    # Sort preliminarily: REAL OPEN POSITIONS (ACTIVE/IN_TREND) strictly before PENDING watchlist,
-    # so untriggered watchlist stocks NEVER steal sector slots, heat, or Sniper slots from live trades!
-    st_bucket = {"ACTIVE": 0, "IN_TREND": 0, "PENDING": 1, "TRAIL_EXIT": 2, "EOD_EXIT": 2, "TIME_VWAP_EXIT": 2, "SL_HIT": 2, "EXPIRED": 3}
+    def _row_tier(x) -> int:
+        _, _, t = assess_intraday_playability(x)
+        return t
 
     def _pre_key(x):
         sc = x.get("scorecard_10p") or x.get("scorecard_9p") or {}
         ps = sc.get("pillars") or []
         pre_pts = sum(int(p["score"]) for p in ps if p.get("id") != 8)
         pre_good = sum(1 for p in ps if p.get("id") != 8 and int(p["score"]) >= min_pillar_score)
+        tier = _row_tier(x)
         if x.get("is_option_strike"):
             # Deterministic Natenberg optimal mild-ITM delta (~0.62Δ) & liquidity ordering
             # (eliminates non-deterministic concurrent thread-completion tie-breaking!)
             si_k = x.get("strike_info") or {}
             b_del = abs(float(si_k.get("bsm_delta") or si_k.get("est_delta") or 0.50))
             return (
-                st_bucket.get(x.get("status"), 3),
+                tier,
                 -pre_good,
                 -pre_pts,
                 -float(x.get("inst_rank_score") or 0.0),
@@ -2795,9 +2938,10 @@ def apply_portfolio_pillar8_and_rank(
                 str(x.get("symbol") or ""),
             )
         return (
-            st_bucket.get(x.get("status"), 3),
+            tier,
             -pre_good,
             -pre_pts,
+            -float(x.get("rrs") or 0.0),
             -float(x.get("inst_rank_score") or 0.0),
             -float(x.get("rvol") or 0.0),
         )
@@ -2829,22 +2973,30 @@ def apply_portfolio_pillar8_and_rank(
         sc = r.get("scorecard_10p") or r.get("scorecard_9p")
         if not isinstance(sc, dict) or not sc.get("pillars"):
             continue
+        playable, play_reason, play_tier = assess_intraday_playability(r)
+        r["playable"] = bool(playable)
+        r["playability_reason"] = play_reason
+        r["actionability_tier"] = play_tier
+
         if r.get("is_option_strike"):
             sec = f"{r.get('underlying_symbol') or 'INDEX'} {r.get('opt_type') or 'OPT'}"
             exp_dir = "LONG" if str(r.get("opt_type") or "CE") == "CE" else "SHORT"
         else:
             sec = str(r.get("sector") or get_stock_sector(r.get("symbol", "")))
             exp_dir = str(r.get("side") or "LONG")
-        side = str(r.get("side") or "LONG")
         st = str(r.get("status") or "")
         is_live_open = st in ("ACTIVE", "IN_TREND")
-        is_pending = (st == "PENDING")
+        is_pending = (st == "PENDING") and playable
 
-        # S8.1 Max-1-Per-Sector (open trades claim slots first; pending only checks sector overlap)
-        sec_rank = used_sectors.get(sec, 0) + 1
-        used_sectors[sec] = sec_rank
-        s8_1 = (sec_rank == 1) if r.get("is_option_strike") else ((sec_rank == 1) or (sec == "INDEX"))
-        s8_1_det = f"#1 in {sec}" if s8_1 else f"Dup #{sec_rank} in {sec} (Correlated)"
+        # S8.1 Max-1-Per-Sector (only actionable/live setups claim sector slots!)
+        if is_live_open or is_pending:
+            sec_rank = used_sectors.get(sec, 0) + 1
+            used_sectors[sec] = sec_rank
+            s8_1 = (sec_rank == 1) if r.get("is_option_strike") else ((sec_rank == 1) or (sec == "INDEX"))
+            s8_1_det = f"#1 in {sec}" if s8_1 else f"Dup #{sec_rank} in {sec} (Correlated)"
+        else:
+            s8_1 = False if st == "PENDING" else True
+            s8_1_det = f"Blocked ({play_reason})" if st == "PENDING" else f"Closed ({sec})"
 
         # S8.2 Portfolio Heat <= 3% & Max-3 Same-Direction (Signed Delta-Direction for Option Strikes: CE=LONG, PE=SHORT)
         # ONLY live open positions at INIT SL consume portfolio heat; PENDING checks available headroom without eating heat!
@@ -2862,7 +3014,7 @@ def apply_portfolio_pillar8_and_rank(
             s8_2_det = f"Watch Headroom · Open {open_heat_pct:.2f}%+{trade_heat:.2f}%/{max_heat_pct:.1f}%"
         else:
             s8_2 = True
-            s8_2_det = "Closed / 0% Open Heat"
+            s8_2_det = f"No Slot ({play_reason})" if st == "PENDING" else "Closed / 0% Open Heat"
 
         # S8.3 Daily Drawdown / 2-Loss Kill Switch
         s8_3 = kill_switch_clear
@@ -2873,14 +3025,14 @@ def apply_portfolio_pillar8_and_rank(
         s8_4 = (0.10 <= eff_r_pct <= 1.35)
         s8_4_det = f"{eff_r_pct:.2f}% Actual Risk (Regime {reg_mult:.2f}x)"
 
-        # S8.5 Top-3 Sniper Action Cap (live open positions claim sniper slots first, then top pending fills up to 3)
+        # S8.5 Top-3 Sniper Action Cap (live open positions claim sniper slots first, then actionable coiled pending)
         if is_live_open or is_pending:
             sniper_slot += 1
             s8_5 = (sniper_slot <= 3)
             s8_5_det = f"Sniper #{sniper_slot}/3" if s8_5 else f"Watch Overflow #{sniper_slot} (>3 Cap)"
         else:
-            s8_5 = True
-            s8_5_det = "Closed Ledger"
+            s8_5 = False if st == "PENDING" else True
+            s8_5_det = f"Excluded ({play_reason})" if st == "PENDING" else "Closed Ledger"
 
         new_p8 = _build_pillar_result(8, "Portfolio & Overtrading Cap", "Portfolio Risk", [
             {"id": "S8.1", "name": "Max-1-Per-Sector Cap", "pass": bool(s8_1), "detail": s8_1_det},
@@ -2910,13 +3062,15 @@ def apply_portfolio_pillar8_and_rank(
             1,
         )
 
-    # Final institutional ranking: ALL-10-PILLARS GOOD (ACTIVE/IN_TREND first, then PENDING) strictly at the top!
+    # Final institutional ranking: Actionability Tier (Live -> Fresh Coiled -> Stretched Flag -> Closed -> Unplayable)
+    # with ALL-10-PILLARS GOOD leading each tier!
     rows.sort(
         key=lambda x: (
+            int(x.get("actionability_tier") if x.get("actionability_tier") is not None else _row_tier(x)),
             0 if x.get("all_10_pillars_good") else 1,
-            st_bucket.get(x.get("status"), 3),
             -int(x.get("pillars_good_10") or 0),
             -int(x.get("pillar_total_50") or 0),
+            -float(x.get("rrs") or 0.0),
             -float(x.get("inst_rank_score") or 0.0),
             -float(x.get("rvol") or 0.0),
         )
@@ -3041,6 +3195,7 @@ def evaluate_symbol_session(
     expiry_choice: str = "",
     option_strike_meta=None,
     underlying_eval=None,
+    max_gap_atr: float = DEFAULT_MAX_GAP_ATR,
 ):
     """
     Evaluate ONE symbol on ONE trading session using 100% strictly causal bars (zero lookahead!).
@@ -3094,6 +3249,7 @@ def evaluate_symbol_session(
     prev_high = float(d_info.get("prev_high") or 0.0)
     prev_low = float(d_info.get("prev_low") or 0.0)
     daily_atr_pct = float(d_info.get("daily_atr_pct") or ((daily_atr14 / max(prev_close, EPS)) * 100.0))
+    avg_daily_turn_cr = float(d_info.get("avg_daily_turn_cr") or 0.0)
     crabel_stretch = float(d_info.get("crabel_stretch") or (daily_atr14 * 0.25))
     is_nr7 = bool(d_info.get("is_nr7") or False)
     is_idnr4 = bool(d_info.get("is_idnr4") or False)
@@ -3118,7 +3274,10 @@ def evaluate_symbol_session(
     last_bar = day_5m[-1]
     ltp = float(last_bar["c"])
     vwap_now = float(last_bar["vwap"])
+    open_px = float(day_1m[0]["o"]) if float(day_1m[0].get("o") or 0.0) > 0.0 else float(day_1m[0]["c"])
     day_chg_pct = round(((ltp - prev_close) / max(prev_close, EPS)) * 100.0, 2)
+    intra_chg_pct = round(((ltp - open_px) / max(open_px, EPS)) * 100.0, 2) if open_px > 0.0 else day_chg_pct
+    elapsed_min = max(1, int(day_1m[-1]["min"]) - SESSION_OPEN_MIN + 1)
     turnover_cr = round(sum(float(b["c"]) * float(b["v"]) for b in day_1m) / 1e7, 2)
 
     # Step 1: Opening Range Formation [09:15, 09:15 + orb_min)
@@ -3130,7 +3289,10 @@ def evaluate_symbol_session(
             "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
             "reject_reason": f"Opening range ({orb_min}m) still forming",
             "rvol": 0.0, "daily_atr_pct": round(daily_atr_pct, 2),
-            "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct, "turnover_cr": turnover_cr,
+            "ltp": ltp, "vwap": vwap_now, "open_px": round(open_px, 2),
+            "day_chg_pct": day_chg_pct, "intra_chg_pct": intra_chg_pct,
+            "turnover_cr": turnover_cr, "avg_daily_turn_cr": round(avg_daily_turn_cr, 2),
+            "elapsed_min": elapsed_min,
         }
 
     orb_open = float(orb_1m[0]["o"])
@@ -3165,59 +3327,35 @@ def evaluate_symbol_session(
     else:
         rvol = round(max(open_rvol, cum_rvol), 2)
 
-    # Stock-in-Play & Global Pre-Entry Eligibility Filters
-    if is_opt_strike and hist_days >= 1 and rvol < min_rvol:
+    def _reject_row(reason: str):
         return {
             "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-            "reject_reason": f"Option Strike RVOL {rvol:.2f}x < {min_rvol:.1f}x",
+            "reject_reason": reason,
             "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-            "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-            "turnover_cr": turnover_cr,
+            "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now,
+            "open_px": round(open_px, 2), "day_chg_pct": day_chg_pct, "intra_chg_pct": intra_chg_pct,
+            "turnover_cr": turnover_cr, "avg_daily_turn_cr": round(avg_daily_turn_cr, 2),
+            "elapsed_min": elapsed_min,
         }
+
+    # Stock-in-Play & Global Pre-Entry Eligibility Filters
+    if is_opt_strike and hist_days >= 1 and rvol < min_rvol:
+        return _reject_row(f"Option Strike RVOL {rvol:.2f}x < {min_rvol:.1f}x")
     if not is_idx:
         if rvol < min_rvol:
-            return {
-                "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-                "reject_reason": f"RVOL {rvol:.2f}x < {min_rvol:.1f}x",
-                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-                "turnover_cr": turnover_cr,
-            }
+            return _reject_row(f"RVOL {rvol:.2f}x < {min_rvol:.1f}x")
         if daily_atr_pct < min_atr_pct:
-            return {
-                "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-                "reject_reason": f"Daily ATR {daily_atr_pct:.2f}% < {min_atr_pct:.1f}%",
-                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-                "turnover_cr": turnover_cr,
-            }
-        # Global Exhaustion Gap Rejection (kills SAIL -5.1% / 1.83x ATR exhaustion traps upfront!)
-        if strat != "classic" and gap_atr > DEFAULT_MAX_GAP_ATR:
-            return {
-                "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-                "reject_reason": f"Exhaustion Gap {gap_atr:.2f}x ATR > {DEFAULT_MAX_GAP_ATR:.2f}x",
-                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-                "turnover_cr": turnover_cr,
-            }
+            return _reject_row(f"Daily ATR {daily_atr_pct:.2f}% < {min_atr_pct:.1f}%")
+        # Global Exhaustion Gap Rejection (default 0.75x System-5 parity; 1.0x Crabel/Bellafiore in live STOCK_FNO discovery)
+        eff_gap_cap = float(max_gap_atr if max_gap_atr is not None else DEFAULT_MAX_GAP_ATR)
+        if strat != "classic" and gap_atr > eff_gap_cap:
+            return _reject_row(f"Exhaustion Gap {gap_atr:.2f}x ATR > {eff_gap_cap:.2f}x")
         # Korea Quant 20-day Noise Ratio Filter (bans chronic high-wick whipsaw stocks unless NR7/Narrow CPR!)
         if strat in ("quant", "hybrid") and noise_20 > DEFAULT_MAX_NOISE_20 and (not is_nr7) and (not is_narrow_cpr):
-            return {
-                "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-                "reject_reason": f"Korea Noise20 {noise_20:.2f} > {DEFAULT_MAX_NOISE_20:.2f} (Whipsaw Stock)",
-                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-                "turnover_cr": turnover_cr,
-            }
+            return _reject_row(f"Korea Noise20 {noise_20:.2f} > {DEFAULT_MAX_NOISE_20:.2f} (Whipsaw Stock)")
         # India NSE Wide-CPR Chop Guard in pure Profile mode (unless elite RVOL >= 4.0x)
         if strat == "profile" and is_wide_cpr and rvol < 4.0:
-            return {
-                "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-                "reject_reason": f"Wide CPR ({cpr_width_pct:.2f}%) rotational day",
-                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-                "turnover_cr": turnover_cr,
-            }
+            return _reject_row(f"Wide CPR ({cpr_width_pct:.2f}%) rotational day")
 
     post_bars = [b for b in day_5m if int(b["min_open"]) >= open_end]
     is_doji = (orb_body_pct < 0.10 or abs(orb_close - orb_open) < TICK_SIZE)
@@ -3245,13 +3383,7 @@ def evaluate_symbol_session(
         side = "LONG"
     elif (not is_session_surge) and (not is_doji_open):
         if is_doji:
-            return {
-                "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
-                "reject_reason": "Opening candle Doji",
-                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
-                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
-                "turnover_cr": turnover_cr,
-            }
+            return _reject_row("Opening candle Doji")
         side = "LONG" if orb_close > orb_open else "SHORT"
         # Macro Alignment Fix (kills ZYDUSLIFE +1.43% above VWAP wrongly locked to BUY PE!)
         if strat != "classic":
@@ -3892,6 +4024,7 @@ def evaluate_symbol_session(
         opt_directional_side=opt_dir_side,
         underlying_atr_pct=u_atr_pct,
         underlying_eval=underlying_eval,
+        avg_daily_turn_cr=avg_daily_turn_cr,
     )
 
     # Composite Institutional Quality Score (powered directly by 10-Pillar 50-Point Scorecard!)
@@ -3953,6 +4086,8 @@ def evaluate_symbol_session(
         "cum_rvol": cum_rvol,
         "rvol_source": rvol_source,
         "turnover_cr": turnover_cr,
+        "avg_daily_turn_cr": round(avg_daily_turn_cr, 2),
+        "elapsed_min": elapsed_min,
         "is_session_surge": is_session_surge,
         "trap_flipped": trap_flipped,
         "flip_count": flip_count,
@@ -4001,8 +4136,10 @@ def evaluate_symbol_session(
         "exit_style": ex_style,
         "ltp": round(ltp, 2),
         "vwap": round(vwap_now, 2),
+        "open_px": round(open_px, 2),
         "avwap": round(float(avwap_by_min.get(int(day_5m[-1]["min_close"])) or 0.0), 2),
         "day_chg_pct": day_chg_pct,
+        "intra_chg_pct": intra_chg_pct,
         "peak_r": round(peak_r, 2),
         "mae_r": round(mae_r, 2),
         "mfe_r": round(mfe_r, 2),
@@ -4160,25 +4297,37 @@ def build_dual_top5_lists(rows, top_k: int = DEFAULT_TOP_LIST_N):
             dedup[uid] = r
     pool = list(dedup.values())
 
+    def _dual_tier(x) -> int:
+        _, _, t = assess_intraday_playability(x)
+        return t
+
+    # Never let unplayable/exhausted/broken PENDING rows steal Top-K slots when actionable setups exist!
+    actionable_pool = [r for r in pool if _dual_tier(r) <= 2]
+    rank_pool = actionable_pool if actionable_pool else pool
+
     by_pillars = sorted(
-        pool,
+        rank_pool,
         key=lambda x: (
+            0 if _dual_tier(x) <= 1 else (1 if _dual_tier(x) == 2 else 2),
             -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0),
             -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0),
             -int(x.get("min_pillar_score") or 0),
             st_ord.get(x.get("status"), 9),
+            -float(x.get("rrs") or 0.0),
             -float(x.get("rvol") or 0.0),
             _row_uid(x),
         ),
     )[:k]
 
     by_score = sorted(
-        pool,
+        rank_pool,
         key=lambda x: (
+            0 if _dual_tier(x) <= 1 else (1 if _dual_tier(x) == 2 else 2),
             -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0),
             -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0),
             -int(x.get("min_pillar_score") or 0),
             st_ord.get(x.get("status"), 9),
+            -float(x.get("rrs") or 0.0),
             -float(x.get("rvol") or 0.0),
             _row_uid(x),
         ),
@@ -4694,6 +4843,8 @@ DEFAULT_UOA_BAND_STEPS = 2          # ±2 strikes around spot (5 active strikes:
 UOA_Z_CRITICAL_95 = 1.645           # Standard normal one-sided 95% quantile (p < 0.05)
 UOA_MIN_AOV = 2.0                   # Cao, Chen & Griffin (2005) Abnormal Option Volume >= 2.0x
 UOA_MIN_PRIOR_DAYS = 3              # Minimum prior sessions for unbiased sample variance (df >= 2)
+UOA_MIN_ACTIVE_DAY_RATIO = 0.50     # Roll, Schwartz & Subrahmanyam (2010): active option record >= 50% of lookback days (e.g. >=7/13 for 14d)
+UOA_MIN_CHAIN_TURN_CR = 0.25        # Roll et al. (2010) / Amihud (2002): min Rs.25 Lakh active ±2K option chain turnover (kills thin 1-lot AOV outliers)
 
 
 def select_active_option_band(
@@ -5045,22 +5196,33 @@ def apply_uoa_entry_filter(rows, *, enforce_filter: bool = True):
         elif not u.get("has_data"):
             u["uoa_passed"] = False
             u["verdict"] = "NO OPT DATA"
-        elif int(u.get("prior_active_days") or 0) < UOA_MIN_PRIOR_DAYS:
-            u["uoa_passed"] = False
-            u["verdict"] = "INSUFFICIENT HISTORY"
-        elif float(u.get("z_log_vol") or 0.0) >= UOA_Z_CRITICAL_95 and float(u.get("aov") or 0.0) >= UOA_MIN_AOV:
-            if float(u.get("os_ratio_mult") or 0.0) <= 1.0:
+        else:
+            lb_days = int(u.get("lookback_days") or DEFAULT_UOA_LOOKBACK_DAYS)
+            min_prior_req = max(
+                UOA_MIN_PRIOR_DAYS,
+                int(math.ceil(UOA_MIN_ACTIVE_DAY_RATIO * max(lb_days - 1, 1))) if lb_days >= 10 else UOA_MIN_PRIOR_DAYS,
+            )
+            prior_act = int(u.get("prior_active_days") or 0)
+            chain_turn = float(u.get("opt_turn_cr") or 0.0)
+            if prior_act < min_prior_req:
                 u["uoa_passed"] = False
-                u["verdict"] = "LINEAR / STOCK-LED"
-            elif u.get("buyer_flow_ok"):
-                u["uoa_passed"] = True
-                u["verdict"] = "BUYER SWEEP"
+                u["verdict"] = "ILLIQUID CHAIN" if prior_act >= UOA_MIN_PRIOR_DAYS else "INSUFFICIENT HISTORY"
+            elif chain_turn < UOA_MIN_CHAIN_TURN_CR:
+                u["uoa_passed"] = False
+                u["verdict"] = "ILLIQUID CHAIN"
+            elif float(u.get("z_log_vol") or 0.0) >= UOA_Z_CRITICAL_95 and float(u.get("aov") or 0.0) >= UOA_MIN_AOV:
+                if float(u.get("os_ratio_mult") or 0.0) <= 1.0:
+                    u["uoa_passed"] = False
+                    u["verdict"] = "LINEAR / STOCK-LED"
+                elif u.get("buyer_flow_ok"):
+                    u["uoa_passed"] = True
+                    u["verdict"] = "BUYER SWEEP"
+                else:
+                    u["uoa_passed"] = False
+                    u["verdict"] = "WRITER / FADE RISK"
             else:
                 u["uoa_passed"] = False
-                u["verdict"] = "WRITER / FADE RISK"
-        else:
-            u["uoa_passed"] = False
-            u["verdict"] = "NORMAL FLOW"
+                u["verdict"] = "NORMAL FLOW"
 
         if u["uoa_passed"]:
             passed_rows.append(r)
@@ -6336,6 +6498,77 @@ def _fetch_index_breadth_rows(stock_targets, from_1m: date, to_d: date, used_ses
     return out
 
 
+def select_stage2_playable_pool(qual_rows, *, max_pool: int = DEFAULT_UOA_PRE_POOL, enforce_playability: bool = True):
+    """
+    Published Institutional Stage-1 -> Stage-2 Candidate Pool Builder:
+      1) Applies assess_intraday_playability (Crabel/Bellafiore ATR < 100%, Shannon VWAP hold,
+         SL integrity, Amihud F&O ADV >= Rs.50 Cr/day) so exhausted/broken/illiquid stocks
+         NEVER consume Stage-2 UOA slots or Top-5 slots.
+      2) Combines TWO complementary institutional lenses (up to max_pool = 40):
+           - Lens A (10-Pillar Quality & Coiled Structure): (tier, -pillars_good_10, -pillar_total_50, -rrs, -rvol)
+           - Lens B (Zarattini-Aziz / SMB Relative Strength & Intraday Momentum): (tier, -rrs, -rvol, -abs(intra_chg_pct))
+         so BOTH coiled structural leaders AND fast intraday movers / options-lead-stock candidates
+         enter Stage-2 ±2K UOA without Stage-1 pool starvation!
+    Returns (selected_pool, funnel_stats).
+    """
+    quals = [r for r in (qual_rows or []) if isinstance(r, dict) and r.get("qualified")]
+    filtered_counts = {}
+    playable = []
+    for r in quals:
+        ok, reason, tier = assess_intraday_playability(r)
+        r["playable"] = bool(ok)
+        r["playability_reason"] = reason
+        r["actionability_tier"] = tier
+        if (not enforce_playability) or ok:
+            playable.append(r)
+        else:
+            filtered_counts[reason] = filtered_counts.get(reason, 0) + 1
+
+    cap = max(1, int(max_pool or DEFAULT_UOA_PRE_POOL))
+    half = max(1, (cap + 1) // 2)
+
+    by_quality = sorted(
+        playable,
+        key=lambda x: (
+            int(x.get("actionability_tier") if x.get("actionability_tier") is not None else 2),
+            -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0),
+            -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0),
+            -float(x.get("rrs") or 0.0),
+            -float(x.get("rvol") or 0.0),
+            _row_uid(x),
+        ),
+    )
+    by_momentum = sorted(
+        playable,
+        key=lambda x: (
+            int(x.get("actionability_tier") if x.get("actionability_tier") is not None else 2),
+            -float(x.get("rrs") or 0.0),
+            -float(x.get("rvol") or 0.0),
+            -abs(float(x.get("intra_chg_pct") if x.get("intra_chg_pct") is not None else (x.get("day_chg_pct") or 0.0))),
+            _row_uid(x),
+        ),
+    )
+
+    pool = []
+    seen = set()
+    # Interleave top half of Quality lens & Momentum lens, then fill remainder up to cap
+    for cand in by_quality[:half] + by_momentum[:half] + by_quality[half:] + by_momentum[half:]:
+        if len(pool) >= cap:
+            break
+        uid = _row_uid(cand)
+        if uid and uid not in seen:
+            seen.add(uid)
+            pool.append(cand)
+
+    funnel = {
+        "stage1_qualified": len(quals),
+        "playable": len(playable),
+        "filtered": filtered_counts,
+        "pool_sent": len(pool),
+    }
+    return pool, funnel
+
+
 def run_live_scan(args):
     if not get_upstox_token():
         print(f"[System 7] [ERROR] Set {ENV_UPSTOX_TOKEN} (or {ENV_FALLBACK_TOKEN}) before running live scan.")
@@ -6350,6 +6583,21 @@ def run_live_scan(args):
     expiry_choice = str(getattr(args, "expiry", DEFAULT_EXPIRY_CHOICE) or DEFAULT_EXPIRY_CHOICE).strip()
     strike_steps = max(1, min(DEFAULT_INDEX_STRIKE_WINDOW, int(getattr(args, "strike_steps", DEFAULT_INDEX_STRIKE_WINDOW) or DEFAULT_INDEX_STRIKE_WINDOW)))
     idx_filter_raw = str(getattr(args, "index_symbol", "") or "").strip().upper()
+    use_uoa_filter = bool(getattr(args, "uoa_filter", True))
+    uoa_lookback = max(5, int(getattr(args, "uoa_lookback", DEFAULT_UOA_LOOKBACK_DAYS) or DEFAULT_UOA_LOOKBACK_DAYS))
+    # Zarattini, Barbon & Aziz (2024, SSRN 4729284) + Pan & Poteshman (2006):
+    # Use >= 1.0x RVOL Stage-1 discovery floor for STOCK_FNO + UOA unless user explicitly passed --min-rvol.
+    raw_min_rvol = getattr(args, "min_rvol", None)
+    eff_min_rvol = (
+        float(raw_min_rvol)
+        if raw_min_rvol is not None
+        else (DEFAULT_SIP_MIN_RVOL if (args.mode == "STOCK_FNO" and use_uoa_filter) else DEFAULT_MIN_RVOL)
+    )
+    eff_max_gap_atr = (
+        DEFAULT_BREAKAWAY_MAX_GAP_ATR
+        if (args.mode == "STOCK_FNO" and args.strategy != "classic")
+        else DEFAULT_MAX_GAP_ATR
+    )
 
     now_ist = datetime.now(IST)
     if (not args.date) and (not args.time) and (not getattr(args, "allow_before_10", False)):
@@ -6411,7 +6659,7 @@ def run_live_scan(args):
                     sym, b1m, use_sess, mode=args.mode, orb_min=args.orb_min,
                     exit_style=args.exit_style, daily_ctx=dctx, target_meta=tmeta,
                     capital=args.capital, risk_pct_cap=args.risk_pct,
-                    min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                    min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
                     audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                     audit_start_min=audit_start_min, nifty_ctx=nifty_ctx,
                     max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
@@ -6419,6 +6667,7 @@ def run_live_scan(args):
                     allow_trap_reversal=args.allow_trap_reversal,
                     min_pillar_score=min_p_score, friction_pct=friction_pct,
                     expiry_choice=expiry_choice,
+                    max_gap_atr=eff_max_gap_atr,
                 )
                 if ev:
                     if tmeta.get("spot_ref_px"):
@@ -6431,7 +6680,7 @@ def run_live_scan(args):
             except Exception:
                 continue
 
-    # Compute live F&O Breadth, Rupee-Vol Breadth, Dispersion σ_XS & Sector Pack Ranking!
+    # Compute live F&O Breadth, Intraday VWAP Rupee-Vol Breadth, Dispersion σ_XS & Sector Pack Ranking!
     regime_source = results
     if args.mode == "INDEX_OPTIONS" and univ.get("stocks"):
         try:
@@ -6446,79 +6695,119 @@ def run_live_scan(args):
     regime_ctx = compute_market_regime(regime_source, nifty_ctx, used_sess_ref)
     print(
         f"[System 7 v3] Scanned {len(results)}/{len(targets)} symbols in {time.time() - t0:.1f}s | "
-        f"Regime: {regime_ctx['regime_bias']} ({regime_ctx['breadth_vwap_pct']:.1f}% >VWAP · σ_XS {regime_ctx['dispersion_pct']:.2f}%).",
+        f"Regime: {regime_ctx['regime_bias']} ({regime_ctx['breadth_vwap_pct']:.1f}% >VWAP · Vol-Br {regime_ctx['vol_breadth_pct']:.1f}% · σ_XS {regime_ctx['dispersion_pct']:.2f}%).",
         flush=True,
     )
 
-    # First pass selects a wide pool covering BOTH Top-5 lists (by Pillars /10 AND by Score /50) for live enrichment!
-    pre_pool_n = max(args.top_n, top_list_n * 3, 15) if args.strategy != "classic" else args.top_n
-    selected = select_top_stocks_in_play(
-        results, top_n=pre_pool_n, rvol_mode=args.rvol_mode, strategy=args.strategy,
-        regime_ctx=regime_ctx, min_pillar_score=min_p_score, only_all_9=False,
-    )
-    if args.strategy != "classic":
-        qual_all = [r for r in results if r and r.get("qualified")]
-        pre_dual = build_dual_top5_lists(qual_all, top_k=top_list_n * 2)
-        seen_pre = {_row_uid(r) for r in selected}
-        for cand in pre_dual["combined_unique"]:
-            uid = _row_uid(cand)
-            if uid not in seen_pre and len(selected) < max(20, pre_pool_n):
-                seen_pre.add(uid)
-                selected.append(cand)
-
-    is_live_now = inc_intra and (target_d == now_ist.date()) and (not args.time)
-    idx_deriv_by_sym = {}
-
-    # Enrich shortlist with LIVE Upstox Option Chain OI + Futures OI + Live Option Spread BEFORE final 10-Pillar scoring!
-    if selected:
-        def _enrich_one(row):
-            sym = row["symbol"]
-            tup = bundle_by_sym.get(sym)
+    # Re-evaluate ALL Stage-1 qualified symbols in-memory with live regime_ctx (zero API calls, ~50ms!)
+    # so Sector Rotation & Market Tide scores are accurate BEFORE Stage-2 UOA pool selection!
+    qual_stage1 = [r for r in results if r and r.get("qualified")]
+    if args.strategy != "classic" and qual_stage1:
+        rescored_stage1 = []
+        for qrow in qual_stage1:
+            tup = bundle_by_sym.get(qrow["symbol"])
             if not tup:
-                return row
+                rescored_stage1.append(qrow)
+                continue
             b1m, dctx, tmeta, use_sess = tup
-            deriv = fetch_live_derivatives_context(tmeta, float(row.get("ltp") or 0.0)) if is_live_now else None
-            if deriv and args.mode == "INDEX_OPTIONS":
-                idx_deriv_by_sym[sym] = deriv
-            oq = None
-            if is_live_now and row.get("strike_info") and row["strike_info"].get("opt_key"):
-                oq = fetch_live_option_quote(row["strike_info"]["opt_key"])
-            updated = evaluate_symbol_session(
-                sym, b1m, use_sess, mode=args.mode, orb_min=args.orb_min,
+            ev_reg = evaluate_symbol_session(
+                qrow["symbol"], b1m, use_sess, mode=args.mode, orb_min=args.orb_min,
                 exit_style=args.exit_style, daily_ctx=dctx, target_meta=tmeta,
                 capital=args.capital, risk_pct_cap=args.risk_pct,
-                min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                 audit_start_min=audit_start_min, nifty_ctx=nifty_ctx,
-                deriv_ctx=deriv, regime_ctx=regime_ctx, opt_quote=oq,
+                regime_ctx=regime_ctx,
                 max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
                 strategy=args.strategy, time_stop_min=args.time_stop_min,
                 allow_trap_reversal=args.allow_trap_reversal,
                 min_pillar_score=min_p_score, friction_pct=friction_pct,
                 expiry_choice=expiry_choice,
+                max_gap_atr=eff_max_gap_atr,
             )
-            out_row = updated or row
+            out_q = ev_reg or qrow
             if tmeta.get("spot_ref_px"):
-                out_row["spot_ref_px"] = float(tmeta["spot_ref_px"])
+                out_q["spot_ref_px"] = float(tmeta["spot_ref_px"])
             if tmeta.get("data_source"):
-                out_row["data_source"] = str(tmeta["data_source"])
-            if oq and not out_row.get("opt_quote"):
-                out_row["opt_quote"] = oq
-            return out_row
+                out_q["data_source"] = str(tmeta["data_source"])
+            rescored_stage1.append(out_q)
+        qual_stage1 = rescored_stage1
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(selected))) as ex_d:
-            selected = list(ex_d.map(_enrich_one, selected))
+    # Stage-1 Playability Gate + Wide Dual-Lens Candidate Pool (Quality ∪ Intraday RRS/Momentum)
+    # Prevents exhausted (>=100% ATR), VWAP-broken, or illiquid stocks from starving fresh movers before UOA!
+    if args.mode in ("STOCK_FNO", "CASH_EQUITY") and args.strategy != "classic":
+        pre_pool_cap = max(DEFAULT_UOA_PRE_POOL, args.top_n, top_list_n * 4) if (args.mode == "STOCK_FNO" and use_uoa_filter) else max(args.top_n, top_list_n * 3, 20)
+        selected, funnel_stats = select_stage2_playable_pool(
+            qual_stage1, max_pool=pre_pool_cap, enforce_playability=True,
+        )
+        filt_parts = ", ".join(f"{k}:{v}" for k, v in sorted(funnel_stats["filtered"].items()))
+        print(
+            f"[System 7 v3 | Funnel] {len(results)} Scanned -> {funnel_stats['stage1_qualified']} Stage-1 "
+            f"(RVOL>={eff_min_rvol:.1f}x) -> {funnel_stats['playable']} Playable"
+            f"{f' (Filtered: {filt_parts})' if filt_parts else ''} -> {funnel_stats['pool_sent']} to Stage-2.",
+            flush=True,
+        )
+    else:
+        pre_pool_n = max(args.top_n, top_list_n * 3, 15) if args.strategy != "classic" else args.top_n
+        selected = select_top_stocks_in_play(
+            qual_stage1 if qual_stage1 else results, top_n=pre_pool_n, rvol_mode=args.rvol_mode,
+            strategy=args.strategy, regime_ctx=regime_ctx, min_pillar_score=min_p_score, only_all_9=False,
+        )
+
+    is_live_now = inc_intra and (target_d == now_ist.date()) and (not args.time)
+    idx_deriv_by_sym = {}
+
+    # Enrich shortlist with LIVE Upstox Option Chain OI + Futures OI + Live Option Spread when live!
+    # (In replay/offline snapshots, regime_ctx is already applied in-memory above — zero wasted CPU!)
+    if selected:
+        if is_live_now:
+            def _enrich_one(row):
+                sym = row["symbol"]
+                tup = bundle_by_sym.get(sym)
+                if not tup:
+                    return row
+                b1m, dctx, tmeta, use_sess = tup
+                deriv = fetch_live_derivatives_context(tmeta, float(row.get("ltp") or 0.0))
+                if deriv and args.mode == "INDEX_OPTIONS":
+                    idx_deriv_by_sym[sym] = deriv
+                oq = None
+                if row.get("strike_info") and row["strike_info"].get("opt_key"):
+                    oq = fetch_live_option_quote(row["strike_info"]["opt_key"])
+                updated = evaluate_symbol_session(
+                    sym, b1m, use_sess, mode=args.mode, orb_min=args.orb_min,
+                    exit_style=args.exit_style, daily_ctx=dctx, target_meta=tmeta,
+                    capital=args.capital, risk_pct_cap=args.risk_pct,
+                    min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
+                    audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
+                    audit_start_min=audit_start_min, nifty_ctx=nifty_ctx,
+                    deriv_ctx=deriv, regime_ctx=regime_ctx, opt_quote=oq,
+                    max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                    strategy=args.strategy, time_stop_min=args.time_stop_min,
+                    allow_trap_reversal=args.allow_trap_reversal,
+                    min_pillar_score=min_p_score, friction_pct=friction_pct,
+                    expiry_choice=expiry_choice,
+                    max_gap_atr=eff_max_gap_atr,
+                )
+                out_row = updated or row
+                if tmeta.get("spot_ref_px"):
+                    out_row["spot_ref_px"] = float(tmeta["spot_ref_px"])
+                if tmeta.get("data_source"):
+                    out_row["data_source"] = str(tmeta["data_source"])
+                if oq and not out_row.get("opt_quote"):
+                    out_row["opt_quote"] = oq
+                return out_row
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(selected))) as ex_d:
+                selected = list(ex_d.map(_enrich_one, selected))
 
         # ------------------------------------------------------------------
         # STAGE-2 STOCK_FNO: 14-Day Intraday Active-Chain (±2 Strikes) UOA Filter
-        #   - Roll, Schwartz & Subrahmanyam (2010) / Johnson & So (2012) O/S > 1.0
+        #   - Roll, Schwartz & Subrahmanyam (2010) / Johnson & So (2012) O/S > 1.0 + Continuous Chain Liquidity
         #   - Admati & Pfleiderer (1988) Same-Clock Time-Matched Intraday Window
         #   - Ajinkya & Jain (1989) Log-Volume Z >= 1.645 & Cao et al. (2005) AOV >= 2.0
         #   - Pan & Poteshman (2006) + BSM (1973) ΔIV >= 0 Buyer-Initiated Flow
         # Runs strictly BEFORE Pillar-8 portfolio slot allocation & ranking!
         # ------------------------------------------------------------------
-        use_uoa_filter = bool(getattr(args, "uoa_filter", True))
-        uoa_lookback = max(5, int(getattr(args, "uoa_lookback", DEFAULT_UOA_LOOKBACK_DAYS) or DEFAULT_UOA_LOOKBACK_DAYS))
         if args.mode == "STOCK_FNO" and selected and use_uoa_filter:
             from_uoa = target_d - timedelta(days=max(24, int(uoa_lookback * 2.0)))
             cut_m_uoa = (cutoff_dt.hour * 60 + cutoff_dt.minute) if cutoff_dt is not None else None
@@ -6559,7 +6848,7 @@ def run_live_scan(args):
                         include_intraday=inc_intra, cutoff_dt=cutoff_dt,
                     )
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(fetch_jobs))) as ex_u:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(fetch_jobs))) as ex_u:
                     for ok, obars in ex_u.map(_fetch_opt_key, list(fetch_jobs.keys())):
                         opt_bars_cache[ok] = obars or []
 
@@ -6896,11 +7185,12 @@ def run_backtest(args):
         if f_str <= b["sess"] <= t_str
     })
 
+    bt_min_rvol = float(args.min_rvol) if getattr(args, "min_rvol", None) is not None else DEFAULT_MIN_RVOL
     compare_res = None
     if getattr(args, "compare_models", False):
         compare_res = compare_models_on_bundles(
             bundles, all_sessions, nifty_ctx, args.mode, args.exit_style,
-            args.capital, args.risk_pct, args.min_rvol, args.min_atr_pct,
+            args.capital, args.risk_pct, bt_min_rvol, args.min_atr_pct,
             args.top_n, args.rvol_mode, args.max_reentries, args.time_stop_min,
             min_pillar_score=min_p_score, only_all_9=only_all_9, friction_pct=friction_pct,
         )
@@ -6919,7 +7209,7 @@ def run_backtest(args):
                 sym, b1m, sess, mode=args.mode, orb_min=args.orb_min,
                 exit_style=ex_style, daily_ctx=dctx, target_meta=tmeta,
                 capital=args.capital, risk_pct_cap=args.risk_pct,
-                min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                min_rvol=bt_min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                 live_audit=False, nifty_ctx=nifty_ctx, max_reentries=args.max_reentries,
                 rvol_mode=args.rvol_mode, strategy=args.strategy,
@@ -6941,7 +7231,7 @@ def run_backtest(args):
                     q["symbol"], b1m, sess, mode=args.mode, orb_min=args.orb_min,
                     exit_style=ex_style, daily_ctx=dctx, target_meta=tmeta,
                     capital=args.capital, risk_pct_cap=args.risk_pct,
-                    min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                    min_rvol=bt_min_rvol, min_atr_pct=args.min_atr_pct,
                     audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                     live_audit=False, nifty_ctx=nifty_ctx, regime_ctx=last_regime,
                     max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
@@ -7048,7 +7338,7 @@ def main():
                    help="Disable the 14-day intraday Option-Strike Volume Contribution %% (UOA) entry filter")
     p.add_argument("--uoa-lookback", type=int, default=DEFAULT_UOA_LOOKBACK_DAYS,
                    help="Trading-session lookback window for intraday option-strike volume contribution %% (default: 14)")
-    p.add_argument("--min-rvol", type=float, default=DEFAULT_MIN_RVOL, help="Minimum Relative Volume multiple (default: 2.0)")
+    p.add_argument("--min-rvol", type=float, default=None, help="Minimum Relative Volume multiple (default: 1.0x Zarattini-Aziz floor for STOCK_FNO+UOA; 2.0x otherwise)")
     p.add_argument("--rvol-mode", default=DEFAULT_RVOL_MODE, choices=VALID_RVOL_MODES, help="RVOL mode: both (default), open, session")
     p.add_argument("--min-atr-pct", type=float, default=DEFAULT_MIN_ATR_PCT, help="Minimum 14-day Daily ATR %% (default: 1.2)")
     p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, help="Shortlist pool size before Dual Top-5 ranking (default: 10)")
