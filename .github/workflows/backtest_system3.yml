@@ -24,9 +24,9 @@ on:
         default: ''
         type: string
       scan_time:
-        description: 'Causal Scan Snapshot Time (HH:MM IST) - Defaults to 10:00'
+        description: 'Causal Scan Snapshot Time (HH:MM IST, or "auto" -> 09:35 STOCK_FNO / 10:00 INDEX_OPTIONS)'
         required: false
-        default: '10:00'
+        default: 'auto'
         type: string
       eod_time:
         description: 'Forward EOD Cutoff Time (HH:MM IST) - Defaults to 15:30'
@@ -59,7 +59,7 @@ on:
         default: true
         type: boolean
       track_symbol:
-        description: 'Optional Symbol Filter (e.g. BANKNIFTY or NYKAA,BPCL)'
+        description: 'Optional Symbol Filter (e.g. SENSEX,BANKNIFTY or NYKAA,BPCL)'
         required: false
         default: ''
         type: string
