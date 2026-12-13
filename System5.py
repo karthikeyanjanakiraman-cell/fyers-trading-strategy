@@ -62,7 +62,7 @@ except ImportError:
 IST = timezone(timedelta(hours=5, minutes=30))
 SESSION_OPEN_MIN = 9 * 60 + 15           # 09:15 IST
 IB_END_MIN = 10 * 60 + 15                # 10:15 IST — True 1-Hr Initial Balance
-AUDIT_START_MIN = 10 * 60 + 0            # 10:00 IST — Default live start / audit time
+AUDIT_START_MIN = 9 * 60 + 35            # 10:00 IST — Default live start / audit time
 MIDDAY_CHOP_START_MIN = 11 * 60 + 15     # 11:15 IST — Intraday U-curve midday chop start
 MIDDAY_CHOP_END_MIN = 13 * 60 + 30       # 13:30 IST — Intraday U-curve midday chop end
 SESSION_CLOSE_MIN = 15 * 60 + 30         # 15:30 IST
