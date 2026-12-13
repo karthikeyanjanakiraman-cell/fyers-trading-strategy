@@ -95,7 +95,6 @@ jobs:
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
-          SECRET_TRACK: ${{ secrets.TRACK_SYMBOL }}
           INPUT_MODE: ${{ inputs.trading_mode }}
           PARAM_START_DATE: ${{ inputs.start_date }}
           PARAM_END_DATE: ${{ inputs.end_date }}
@@ -155,8 +154,6 @@ jobs:
 
           if [ -n "$PARAM_TRACK" ]; then
             EXTRA_ARGS+=("--track" "$PARAM_TRACK")
-          elif [ -n "$SECRET_TRACK" ]; then
-            EXTRA_ARGS+=("--track" "$SECRET_TRACK")
           fi
 
           # 3. Auto-detect backtest runner filename (works with backtest_system7.py OR backtest_system3.py)
