@@ -8496,7 +8496,10 @@ def _evaluate_prefilter_from_quote(target, raw_quote, base_entry, orb_min: int, 
     vol = float(raw_quote.get("volume") or 0.0)
     ohlc = raw_quote.get("ohlc") or {}
     open_px = float(ohlc.get("open") or 0.0) or ltp
-    prev_close = float(ohlc.get("close") or 0.0) or float(base_entry.get("prev_close") or 0.0) or open_px
+    base_pc = float(base_entry.get("prev_close") or 0.0)
+    net_chg_raw = raw_quote.get("net_change")
+    net_pc = (ltp - float(net_chg_raw)) if (net_chg_raw is not None and ltp > 0.0) else 0.0
+    prev_close = base_pc if base_pc > 0.0 else (net_pc if net_pc > 0.0 else (float(ohlc.get("close") or 0.0) or open_px))
     day_chg_pct = round(((ltp - prev_close) / max(prev_close, EPS)) * 100.0, 2) if prev_close > 0.0 else 0.0
     intra_chg_pct = round(((ltp - open_px) / max(open_px, EPS)) * 100.0, 2) if open_px > 0.0 else day_chg_pct
     turnover_cr = round((vwap * vol) / 1e7, 2) if vol > 0.0 else 0.0
@@ -8556,7 +8559,10 @@ def _fetch_index_breadth_from_quotes(stock_targets, baseline_symbols=None):
         vol = float(q.get("volume") or 0.0)
         ohlc = q.get("ohlc") or {}
         open_px = float(ohlc.get("open") or 0.0) or ltp
-        prev_c = float(ohlc.get("close") or 0.0) or float(((baseline_symbols or {}).get(ik) or {}).get("prev_close") or 0.0) or open_px
+        base_pc = float(((baseline_symbols or {}).get(ik) or {}).get("prev_close") or 0.0)
+        net_chg_raw = q.get("net_change")
+        net_pc = (ltp - float(net_chg_raw)) if (net_chg_raw is not None and ltp > 0.0) else 0.0
+        prev_c = base_pc if base_pc > 0.0 else (net_pc if net_pc > 0.0 else (float(ohlc.get("close") or 0.0) or open_px))
         chg_pct = ((ltp - prev_c) / max(prev_c, EPS)) * 100.0 if prev_c > 0.0 else 0.0
         intra_pct = ((ltp - open_px) / max(open_px, EPS)) * 100.0 if open_px > 0.0 else chg_pct
         turn_cr = (vwap * vol) / 1e7 if vol > 0.0 else 0.0
@@ -8622,10 +8628,15 @@ def run_live_scan(args, preloaded_baseline=None, preloaded_uoa_cache=None, alert
     target_d = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else now_ist.date()
     target_date_str = target_d.strftime("%Y-%m-%d")
     cutoff_dt = None
-    if args.time:
-        hh, mm = map(int, args.time.split(":"))
+    raw_time_arg = str(getattr(args, "time", "") or "").strip()
+    if raw_time_arg:
+        _t_norm = re.sub(r"[^0-9:]", ":", raw_time_arg)
+        _t_parts = [p for p in _t_norm.split(":") if p]
+        hh = int(_t_parts[0])
+        mm = int(_t_parts[1]) if len(_t_parts) > 1 else 0
         cutoff_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm)
         snap_label = f"{target_d:%Y-%m-%d} {hh:02d}:{mm:02d} IST"
+        print(f"[System 7 v3 | SNAPSHOT] Point-in-time cutoff active: {snap_label} (zero look-ahead)", flush=True)
     else:
         snap_label = f"{target_d:%Y-%m-%d} {now_ist:%H:%M} IST" if target_d == now_ist.date() else f"{target_d:%Y-%m-%d} 15:30 IST"
 
