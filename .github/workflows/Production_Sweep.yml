@@ -29,7 +29,7 @@ on:
       watch_until:
         description: 'Morning Watch Stop Time (HH:MM IST — used in MORNING_WATCH only)'
         required: false
-        default: '10:35'
+        default: '11:00'
         type: string
       poll_interval:
         description: 'Watch Poll Interval in Seconds (300 = 5m candle-aligned)'
@@ -63,7 +63,7 @@ concurrency:
 jobs:
   run_quant_engine:
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    timeout-minutes: 150
 
     steps:
       - name: Checkout Code Repository
