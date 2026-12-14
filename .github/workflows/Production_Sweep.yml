@@ -1,20 +1,17 @@
 name: System3
 
 on:
-  schedule:
-    # 09:05 IST (03:35 UTC) Mon-Fri: deletes earlier-day caches, builds today's baseline pre-market,
-    # watches STOCK_FNO from 09:35 IST & INDEX_OPTIONS (incl. SENSEX) from 10:00 IST until 10:35 IST
-    - cron: '35 3 * * 1-5'
   workflow_dispatch:
     inputs:
       run_type:
-        description: 'Execution Mode'
+        description: 'Execution Mode (AUTO = Morning Watch before watch_until, Fast Scan after)'
         required: true
-        default: 'SINGLE_FAST_SCAN'
+        default: 'AUTO'
         type: choice
         options:
-          - SINGLE_FAST_SCAN
+          - AUTO
           - MORNING_WATCH
+          - SINGLE_FAST_SCAN
           - BUILD_BASELINE_ONLY
       trading_mode:
         description: 'Trading Universe'
@@ -27,7 +24,7 @@ on:
           - INDEX_OPTIONS
           - CASH_EQUITY
       watch_until:
-        description: 'Morning Watch Stop Time (HH:MM IST — used in MORNING_WATCH only)'
+        description: 'Morning Watch Stop Time (HH:MM IST — AUTO switches to Fast Scan at/after this time)'
         required: false
         default: '11:00'
         type: string
@@ -57,24 +54,26 @@ permissions:
   actions: write
 
 concurrency:
-  group: system3-${{ github.event_name }}
+  group: system3-live
   cancel-in-progress: false
 
 jobs:
   run_quant_engine:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
 
     steps:
       - name: Checkout Code Repository
         uses: actions/checkout@v4
 
-      - name: Resolve Current IST Trading Date
+      - name: Resolve Current IST Trading Date & Time
         id: ist
         run: |
           IST_DATE=$(TZ='Asia/Kolkata' date +%Y-%m-%d)
+          IST_HHMM=$(TZ='Asia/Kolkata' date +%H%M)
           echo "date=$IST_DATE" >> "$GITHUB_OUTPUT"
-          echo "IST Date: $IST_DATE"
+          echo "hhmm=$IST_HHMM" >> "$GITHUB_OUTPUT"
+          echo "IST Date: $IST_DATE | IST Time: $IST_HHMM"
 
       - name: Auto-Delete Earlier-Day System 7 Caches from GitHub Actions
         env:
@@ -89,7 +88,8 @@ jobs:
           if not repo or not today:
               raise SystemExit(0)
 
-          keep_prefix = f"system7-cache-{today}-"
+          keep_cache_prefix = f"system7-cache-{today}-"
+          keep_alert_prefix = f"system7-alerted-{today}-"
           res = subprocess.run(
               ["gh", "api", f"repos/{repo}/actions/caches?per_page=100"],
               capture_output=True, text=True
@@ -99,10 +99,15 @@ jobs:
 
           data = json.loads(res.stdout)
           deleted = 0
+          today_alerts = []
           for c in data.get("actions_caches", []):
               key = str(c.get("key") or "")
               cid = c.get("id")
-              if key.startswith("system7-cache-") and not key.startswith(keep_prefix) and cid:
+              if not cid:
+                  continue
+              is_old_cache = key.startswith("system7-cache-") and not key.startswith(keep_cache_prefix)
+              is_old_alert = key.startswith("system7-alerted-") and not key.startswith(keep_alert_prefix)
+              if is_old_cache or is_old_alert:
                   dres = subprocess.run(
                       ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cid}"],
                       capture_output=True, text=True
@@ -110,7 +115,19 @@ jobs:
                   if dres.returncode == 0:
                       print(f"[Cache Cleanup] Deleted earlier-day cache: {key} (id={cid})")
                       deleted += 1
-          print(f"[Cache Cleanup] Earlier-day caches deleted: {deleted} (keeping {keep_prefix}*)")
+              elif key.startswith(keep_alert_prefix):
+                  today_alerts.append((str(c.get("created_at") or ""), cid, key))
+
+          # Keep only the 2 newest same-day alert dedup snapshots so cache stays tiny
+          today_alerts.sort(reverse=True)
+          for _, cid, key in today_alerts[2:]:
+              dres = subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cid}"],
+                  capture_output=True, text=True
+              )
+              if dres.returncode == 0:
+                  deleted += 1
+          print(f"[Cache Cleanup] Old caches deleted: {deleted} (keeping {keep_cache_prefix}* & latest {keep_alert_prefix}*)")
           PY
 
       - name: Initialize Python 3.11 Runtime
@@ -132,6 +149,14 @@ jobs:
           path: .system7_cache
           key: system7-cache-${{ steps.ist.outputs.date }}-v1
 
+      - name: Restore / Save Today's Alert Dedup State (Auto-Deleted Next Day)
+        uses: actions/cache@v4
+        with:
+          path: .system7_alerted
+          key: system7-alerted-${{ steps.ist.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            system7-alerted-${{ steps.ist.outputs.date }}-
+
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
@@ -148,7 +173,8 @@ jobs:
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           SECRET_TRACK: ${{ secrets.TRACK_SYMBOL }}
-          EVENT_NAME: ${{ github.event_name }}
+          IST_DATE: ${{ steps.ist.outputs.date }}
+          IST_HHMM: ${{ steps.ist.outputs.hhmm }}
           INPUT_RUN_TYPE: ${{ inputs.run_type }}
           INPUT_MODE: ${{ inputs.trading_mode }}
           INPUT_WATCH_UNTIL: ${{ inputs.watch_until }}
@@ -158,6 +184,13 @@ jobs:
           PARAM_TRACK: ${{ inputs.track_symbol }}
         run: |
           set -euo pipefail
+
+          # Ensure cache dirs exist & sync latest same-day alerted-signals state into .system7_cache
+          mkdir -p .system7_cache .system7_alerted
+          ALERT_FILE="system7_alerted_${IST_DATE}.json"
+          if [ -f ".system7_alerted/$ALERT_FILE" ]; then
+            cp -f ".system7_alerted/$ALERT_FILE" ".system7_cache/$ALERT_FILE"
+          fi
 
           # Auto-detect engine script (uses System5.py in your repo, or System7_RVOL_ORB.py if renamed)
           if [ -f "System5.py" ] && grep -q "SYSTEM 7" System5.py; then
@@ -169,24 +202,39 @@ jobs:
           fi
           echo "Using engine script: $ENGINE_SCRIPT"
 
-          # Determine run type (cron schedule defaults to MORNING_WATCH; manual dispatch uses input)
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            RUN_TYPE="MORNING_WATCH"
+          RAW_RUN_TYPE="${INPUT_RUN_TYPE:-AUTO}"
+          if [ -z "$INPUT_MODE" ] || [ "$INPUT_MODE" = "BOTH (STOCK_FNO & INDEX_OPTIONS)" ]; then
             CLI_MODE="BOTH"
-            WATCH_UNTIL="10:35"
-            POLL_IV="300"
           else
-            RUN_TYPE="${INPUT_RUN_TYPE:-SINGLE_FAST_SCAN}"
-            if [ -z "$INPUT_MODE" ] || [ "$INPUT_MODE" = "BOTH (STOCK_FNO & INDEX_OPTIONS)" ]; then
-              CLI_MODE="BOTH"
-            else
-              CLI_MODE="$INPUT_MODE"
-            fi
-            WATCH_UNTIL="${INPUT_WATCH_UNTIL:-10:35}"
-            POLL_IV="${INPUT_POLL_INTERVAL:-300}"
+            CLI_MODE="$INPUT_MODE"
           fi
+          WATCH_UNTIL="${INPUT_WATCH_UNTIL:-11:00}"
+          POLL_IV="${INPUT_POLL_INTERVAL:-300}"
+          WATCH_UNTIL_NUM=$(echo "$WATCH_UNTIL" | tr -d ':')
 
-          # Common CLI arguments
+          # AUTO mode:
+          #   - Job 1 (09:30 AM, before watch_until) -> MORNING_WATCH (builds baseline cache + watches until 11:00 IST)
+          #   - Job 2 (at/after 11:00 AM, or any snapshot date/time) -> SINGLE_FAST_SCAN (reuses today's cache in ~15-25s)
+          USE_DEDUP="false"
+          if [ "$RAW_RUN_TYPE" = "AUTO" ]; then
+            if [ -n "$PARAM_BACKTEST_DATE" ] || [ -n "$PARAM_BACKTEST_TIME" ]; then
+              RUN_TYPE="SINGLE_FAST_SCAN"
+            elif [ $((10#$IST_HHMM)) -lt $((10#$WATCH_UNTIL_NUM)) ]; then
+              RUN_TYPE="MORNING_WATCH"
+              USE_DEDUP="true"
+            else
+              RUN_TYPE="SINGLE_FAST_SCAN"
+              USE_DEDUP="true"
+            fi
+          else
+            RUN_TYPE="$RAW_RUN_TYPE"
+            if [ "$RUN_TYPE" = "MORNING_WATCH" ]; then
+              USE_DEDUP="true"
+            fi
+          fi
+          echo "Resolved Run Type: $RUN_TYPE (Input: $RAW_RUN_TYPE | IST: $IST_HHMM | Watch Until: $WATCH_UNTIL | Dedup: $USE_DEDUP)"
+
+          # Common CLI arguments (NO --email-always-send: emails ONLY when qualifying stocks or index setups exist)
           EXTRA_ARGS=("--cache-dir" ".system7_cache" "--workers" "16")
 
           if [ -n "$PARAM_BACKTEST_DATE" ]; then
@@ -214,30 +262,18 @@ jobs:
             echo "=============================================="
             python -u "$ENGINE_SCRIPT" --mode "$CLI_MODE" --watch --poll-interval "$POLL_IV" --watch-until "$WATCH_UNTIL" --dedup-emails "${EXTRA_ARGS[@]}"
           else
-            # Fast Single Scan (restores today's cache in <1s -> finishes in ~15-25s!)
-            if [ "$CLI_MODE" = "BOTH" ]; then
-              MODES=("STOCK_FNO" "INDEX_OPTIONS")
-            else
-              MODES=("$CLI_MODE")
+            echo "=============================================="
+            echo "Starting Fast Single Scan ($CLI_MODE | Cache Reuse | Signal-Only Email)"
+            echo "=============================================="
+            CMD_ARGS=("-u" "$ENGINE_SCRIPT" "--mode" "$CLI_MODE" "--allow-before-10")
+            if [ "$USE_DEDUP" = "true" ]; then
+              CMD_ARGS+=("--dedup-emails")
             fi
+            CMD_ARGS+=("${EXTRA_ARGS[@]}")
+            python "${CMD_ARGS[@]}"
+          fi
 
-            for MODE in "${MODES[@]}"; do
-              echo "=============================================="
-              echo "Starting Fast Scan for Mode: $MODE"
-              echo "=============================================="
-
-              CMD_ARGS=("-u" "$ENGINE_SCRIPT" "--mode" "$MODE" "--allow-before-10")
-
-              # For INDEX_OPTIONS single scan, force email send so it doesn't get skipped when 0 setups
-              if [ "$MODE" = "INDEX_OPTIONS" ]; then
-                CMD_ARGS+=("--email-always-send" "--email-all-window-popups-content")
-              fi
-
-              CMD_ARGS+=("${EXTRA_ARGS[@]}")
-
-              python "${CMD_ARGS[@]}"
-
-              echo "Finished execution for $MODE"
-              sleep 3
-            done
+          # Persist updated same-day alerted-signals state for subsequent post-11:00 fast scans
+          if [ -f ".system7_cache/$ALERT_FILE" ]; then
+            cp -f ".system7_cache/$ALERT_FILE" ".system7_alerted/$ALERT_FILE"
           fi
