@@ -175,13 +175,13 @@ jobs:
           SECRET_TRACK: ${{ secrets.TRACK_SYMBOL }}
           IST_DATE: ${{ steps.ist.outputs.date }}
           IST_HHMM: ${{ steps.ist.outputs.hhmm }}
-          INPUT_RUN_TYPE: ${{ inputs.run_type }}
-          INPUT_MODE: ${{ inputs.trading_mode }}
-          INPUT_WATCH_UNTIL: ${{ inputs.watch_until }}
-          INPUT_POLL_INTERVAL: ${{ inputs.poll_interval }}
-          PARAM_BACKTEST_DATE: ${{ inputs.backtest_date }}
-          PARAM_BACKTEST_TIME: ${{ inputs.backtest_time }}
-          PARAM_TRACK: ${{ inputs.track_symbol }}
+          INPUT_RUN_TYPE: ${{ github.event.inputs.run_type || inputs.run_type }}
+          INPUT_MODE: ${{ github.event.inputs.trading_mode || inputs.trading_mode }}
+          INPUT_WATCH_UNTIL: ${{ github.event.inputs.watch_until || inputs.watch_until }}
+          INPUT_POLL_INTERVAL: ${{ github.event.inputs.poll_interval || inputs.poll_interval }}
+          PARAM_BACKTEST_DATE: ${{ github.event.inputs.backtest_date || inputs.backtest_date }}
+          PARAM_BACKTEST_TIME: ${{ github.event.inputs.backtest_time || inputs.backtest_time }}
+          PARAM_TRACK: ${{ github.event.inputs.track_symbol || inputs.track_symbol }}
         run: |
           set -euo pipefail
 
@@ -208,8 +208,11 @@ jobs:
           else
             CLI_MODE="$INPUT_MODE"
           fi
-          WATCH_UNTIL="${INPUT_WATCH_UNTIL:-11:00}"
-          POLL_IV="${INPUT_POLL_INTERVAL:-300}"
+          # Trim whitespace and normalize HH.MM -> HH:MM on snapshot date/time inputs
+          PARAM_BACKTEST_DATE=$(echo "${PARAM_BACKTEST_DATE:-}" | xargs)
+          PARAM_BACKTEST_TIME=$(echo "${PARAM_BACKTEST_TIME:-}" | xargs | tr '.' ':')
+          WATCH_UNTIL=$(echo "${INPUT_WATCH_UNTIL:-11:00}" | xargs | tr '.' ':')
+          POLL_IV=$(echo "${INPUT_POLL_INTERVAL:-300}" | xargs)
           WATCH_UNTIL_NUM=$(echo "$WATCH_UNTIL" | tr -d ':')
 
           # AUTO mode:
@@ -232,7 +235,8 @@ jobs:
               USE_DEDUP="true"
             fi
           fi
-          echo "Resolved Run Type: $RUN_TYPE (Input: $RAW_RUN_TYPE | IST: $IST_HHMM | Watch Until: $WATCH_UNTIL | Dedup: $USE_DEDUP)"
+          echo "Inputs -> run_type=$RAW_RUN_TYPE | mode=$CLI_MODE | backtest_date='${PARAM_BACKTEST_DATE}' | backtest_time='${PARAM_BACKTEST_TIME}' | watch_until='$WATCH_UNTIL'"
+          echo "Resolved Run Type: $RUN_TYPE (IST: $IST_HHMM | Dedup: $USE_DEDUP)"
 
           # Common CLI arguments (NO --email-always-send: emails ONLY when qualifying stocks or index setups exist)
           EXTRA_ARGS=("--cache-dir" ".system7_cache" "--workers" "16")
