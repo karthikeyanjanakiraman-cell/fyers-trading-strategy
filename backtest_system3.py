@@ -31,6 +31,7 @@ import time
 import argparse
 import importlib.util
 import concurrent.futures
+from bisect import bisect_left
 from datetime import datetime, timedelta
 
 # Ensure same directory is importable and auto-locate System 7 v3 engine even if renamed or in a subfolder
@@ -157,6 +158,46 @@ def _slice_bars_causal(bars_1m, target_sess: str, cutoff_min: int):
     ]
 
 
+def _index_bars_by_session(bars_1m):
+    """Pre-group 1m bars by session once (sorted_sessions, by_sess) for fast O(prior_sessions) causal slicing."""
+    by_sess = {}
+    for b in (bars_1m or []):
+        bs = str(b.get("sess") or "")
+        if bs:
+            by_sess.setdefault(bs, []).append(b)
+    sorted_sessions = sorted(by_sess.keys())
+    return sorted_sessions, by_sess
+
+
+def _slice_indexed_causal(indexed, target_sess: str, cutoff_min: int):
+    """Fast strictly causal 1m slice using pre-indexed (sorted_sessions, by_sess); identical to _slice_bars_causal."""
+    if not indexed or not target_sess:
+        return []
+    sorted_sessions, by_sess = indexed
+    idx = bisect_left(sorted_sessions, target_sess)
+    out = []
+    for s in sorted_sessions[:idx]:
+        out.extend(by_sess[s])
+    t_bars = by_sess.get(target_sess)
+    if t_bars:
+        for b in t_bars:
+            if int(b.get("min") or 0) <= cutoff_min:
+                out.append(b)
+    return out
+
+
+def _get_causal_daily_atr14(dctx, sess: str, fallback_atr: float = 0.0) -> float:
+    """Read strictly causal prior-day Wilder Daily ATR(14) from daily_ctx (handling both daily_atr14 & atr14 keys)."""
+    if fallback_atr and float(fallback_atr) > 0.0:
+        return float(fallback_atr)
+    if isinstance(dctx, dict) and sess:
+        dinfo = dctx.get(sess) or {}
+        v = float(dinfo.get("daily_atr14") or dinfo.get("atr14") or 0.0)
+        if v > 0.0:
+            return v
+    return 0.0
+
+
 def _get_causal_spot_px(tmeta: dict, target_sess: str, cutoff_min: int, fallback_px: float = 0.0) -> float:
     """Strictly causal Cash Index Spot close at (target_sess, cutoff_min) — eliminates end-of-period spot leakage."""
     spot_bars = (tmeta or {}).get("spot_1m") or []
@@ -182,11 +223,16 @@ def _resolve_scan_and_audit_times(raw_scan_time: str, mode: str):
     return scan_str, audit_str
 
 
-def _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, target_sess: str, cutoff_min: int):
+def _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, target_sess: str, cutoff_min: int, *, nifty_indexed=None):
     """Build strictly causal NIFTY 50 benchmark context up to (target_sess, cutoff_min)."""
-    if not nifty_b1m:
+    if nifty_indexed is not None:
+        causal_nb = _slice_indexed_causal(nifty_indexed, target_sess, cutoff_min)
+    elif nifty_b1m:
+        causal_nb = _slice_bars_causal(nifty_b1m, target_sess, cutoff_min)
+    else:
         return {}
-    causal_nb = _slice_bars_causal(nifty_b1m, target_sess, cutoff_min)
+    if not causal_nb:
+        return {}
     return s7.build_nifty_benchmark_ctx(causal_nb, nifty_daily_ctx)
 
 
@@ -209,6 +255,7 @@ def compute_vpp_metrics(
     min_rvol: float = 1.5,
     lookback_days: int = 14,
     rel_vpp_max: float = 0.85,
+    by_sess_indexed=None,
 ) -> dict:
     """
     Strictly causal Volume-Per-Paise (VPP / Inverse Kyle's Lambda) & Paise-to-1.5x-RVOL analyzer.
@@ -219,8 +266,8 @@ def compute_vpp_metrics(
       - rupees_for_15x / atr_mult_for_15x: how many rupees (and % of Daily ATR) price would have to
         travel at today's VPP to accumulate `min_rvol` (1.5x) volume.
       - is_vacuum_candidate: catches early stealth movers (like ANGELONE) whose thin book makes
-        fixed 1.5x RVOL unreachable before ATR exhaustion, guarded by directional smoothness &
-        pullback absorption asymmetry.
+        fixed 1.5x RVOL unreachable before ATR exhaustion, guarded by 5-minute Kaufman ER,
+        range-hold strength, and 5-minute pullback absorption/bar dominance.
       - is_climax_wall: flags late RVOL>=1.5x spikes where ATR is already burned (>=68%) and
         VPP spikes (>=1.85x normal), indicating distribution/exhaustion.
     """
@@ -239,32 +286,51 @@ def compute_vpp_metrics(
         "pullback_absorb_ratio": 1.0,
         "counter_bar_pct": 0.5,
         "er_today": 0.0,
+        "hold_pos": 0.0,
         "impulse_rel_vpp": 1.0,
         "dynamic_rvol_floor": float(min_rvol or 1.5),
         "is_vacuum_candidate": False,
         "is_climax_wall": False,
         "vpp_tag": "VPP_NORMAL",
+        "_diag_rvol_band": False,
+        "_diag_rel_vpp": False,
+        "_diag_atr_fuel": False,
+        "_diag_er5m_hold": False,
     }
-    if not bars_1m or not target_sess:
+    if not target_sess or (by_sess_indexed is None and not bars_1m):
         return empty
 
-    by_sess = {}
-    for b in bars_1m:
-        bs = str(b.get("sess") or "")
-        bm = int(b.get("min") or 0)
-        if not bs or bm > scan_min:
-            continue
-        if bs > target_sess:
-            continue
-        by_sess.setdefault(bs, []).append(b)
-
-    today_bars = by_sess.get(target_sess) or []
-    if len(today_bars) < 5:
-        return empty
-
-    prior_sessions = sorted(s for s in by_sess.keys() if s < target_sess)[-max(5, int(lookback_days or 14)):]
-    if len(prior_sessions) < 4:
-        return empty
+    lb = max(5, int(lookback_days or 14))
+    if by_sess_indexed is not None:
+        sorted_sessions, all_by_sess = by_sess_indexed
+        t_raw = all_by_sess.get(target_sess)
+        if not t_raw:
+            return empty
+        today_bars = [b for b in t_raw if int(b.get("min") or 0) <= scan_min]
+        if len(today_bars) < 5:
+            return empty
+        idx = bisect_left(sorted_sessions, target_sess)
+        prior_sessions = sorted_sessions[max(0, idx - lb): idx]
+        if len(prior_sessions) < 4:
+            return empty
+        by_sess = {
+            ps: [b for b in all_by_sess[ps] if int(b.get("min") or 0) <= scan_min]
+            for ps in prior_sessions
+        }
+    else:
+        by_sess = {}
+        for b in bars_1m:
+            bs = str(b.get("sess") or "")
+            bm = int(b.get("min") or 0)
+            if not bs or bm > scan_min or bs > target_sess:
+                continue
+            by_sess.setdefault(bs, []).append(b)
+        today_bars = by_sess.get(target_sess) or []
+        if len(today_bars) < 5:
+            return empty
+        prior_sessions = sorted(s for s in by_sess.keys() if s < target_sess)[-lb:]
+        if len(prior_sessions) < 4:
+            return empty
 
     prior_vpps = []
     prior_vols = []
@@ -274,7 +340,7 @@ def compute_vpp_metrics(
             continue
         p_vol = sum(float(x.get("v") or 0.0) for x in pb)
         p_hi = max(float(x.get("h") or 0.0) for x in pb)
-        p_lo = min(float(x.get("l") or 0.0) for x in pb if float(x.get("l") or 0.0) > 0.0) if any(float(x.get("l") or 0.0) > 0.0 for x in pb) else 0.0
+        p_lo = min((float(x.get("l") or 0.0) for x in pb if float(x.get("l") or 0.0) > 0.0), default=0.0)
         if p_vol <= 0.0 or p_hi <= 0.0 or p_lo <= 0.0:
             continue
         p_rng_paise = max((p_hi - p_lo) * 100.0, 5.0)
@@ -293,7 +359,7 @@ def compute_vpp_metrics(
     t_open = float(today_bars[0].get("o") or today_bars[0].get("c") or 0.0)
     t_close = float(today_bars[-1].get("c") or 0.0)
     t_hi = max(float(x.get("h") or 0.0) for x in today_bars)
-    t_lo = min(float(x.get("l") or 0.0) for x in today_bars if float(x.get("l") or 0.0) > 0.0) if any(float(x.get("l") or 0.0) > 0.0 for x in today_bars) else 0.0
+    t_lo = min((float(x.get("l") or 0.0) for x in today_bars if float(x.get("l") or 0.0) > 0.0), default=0.0)
     if t_vol <= 0.0 or t_open <= 0.0 or t_close <= 0.0 or t_hi <= 0.0 or t_lo <= 0.0:
         return empty
 
@@ -307,22 +373,43 @@ def compute_vpp_metrics(
     paise_for_15x = target_vol_15x / max(vpp_today, 1e-6)
     rupees_for_15x = paise_for_15x / 100.0
 
-    # Fallback ATR estimate from prior session ranges if daily_atr14 wasn't passed
+    # Strictly causal Wilder Daily ATR(14) (fallback to 2% price only if daily_atr14 is unavailable)
     atr_val = float(daily_atr14 or 0.0)
     if atr_val <= 0.0:
         atr_val = max(t_close * 0.02, day_rng_rs)
     atr_mult_for_15x = rupees_for_15x / max(atr_val, s7.EPS)
     atr_used_pct = (day_rng_rs / max(atr_val, s7.EPS)) * 100.0
 
-    # Directional VPP asymmetry (Up-bar VPP vs Down-bar VPP) & Directional Efficiency Ratio
+    # Aggregate today's 1m bars into 5-minute bars so Kaufman ER & pullback asymmetry measure real
+    # directional structure (7-10 bars by 09:50-10:00) instead of 1-minute micro-tick noise!
+    bars_5m_map = {}
+    for b in today_bars:
+        bm = int(b.get("min") or 555)
+        slot = (bm - 555) // 5
+        bo = float(b.get("o") or b.get("c") or 0.0)
+        bh = float(b.get("h") or bo)
+        bl = float(b.get("l") or bo)
+        bc = float(b.get("c") or bo)
+        bv = float(b.get("v") or 0.0)
+        cur5 = bars_5m_map.get(slot)
+        if cur5 is None:
+            bars_5m_map[slot] = {"o": bo, "h": bh, "l": bl, "c": bc, "v": bv}
+        else:
+            if bh > cur5["h"]:
+                cur5["h"] = bh
+            if bl > 0.0 and (cur5["l"] <= 0.0 or bl < cur5["l"]):
+                cur5["l"] = bl
+            cur5["c"] = bc
+            cur5["v"] += bv
+    bars_5m = [bars_5m_map[k] for k in sorted(bars_5m_map.keys())]
+
+    # Directional VPP asymmetry (Up-bar VPP vs Down-bar VPP) & 5-Minute Kaufman Efficiency Ratio
     up_vol, up_paise, up_cnt = 0.0, 0.0, 0
     dn_vol, dn_paise, dn_cnt = 0.0, 0.0, 0
     abs_body_sum = 0.0
-    for b in today_bars:
-        bo = float(b.get("o") or 0.0)
-        bc = float(b.get("c") or 0.0)
-        bv = float(b.get("v") or 0.0)
-        body = bc - bo
+    for b5 in bars_5m:
+        body = float(b5["c"]) - float(b5["o"])
+        bv = float(b5["v"])
         abs_body_sum += abs(body)
         if body > 0.0:
             up_vol += bv
@@ -337,6 +424,7 @@ def compute_vpp_metrics(
     dn_vpp = (dn_vol / dn_paise) if dn_paise > 0.0 else 0.0
     is_bull = (t_close >= t_open)
     dir_bars = max(1, up_cnt + dn_cnt)
+    hold_pos = ((t_close - t_lo) / day_rng_rs) if is_bull else ((t_hi - t_close) / day_rng_rs)
     if is_bull:
         counter_bar_pct = dn_cnt / dir_bars
         pullback_absorb_ratio = (dn_vpp / max(up_vpp, 1e-6)) if (up_vpp > 0.0 and dn_vpp > 0.0) else (1.5 if dn_cnt == 0 else 1.0)
@@ -346,29 +434,27 @@ def compute_vpp_metrics(
         pullback_absorb_ratio = (up_vpp / max(dn_vpp, 1e-6)) if (dn_vpp > 0.0 and up_vpp > 0.0) else (1.5 if up_cnt == 0 else 1.0)
         impulse_vpp = dn_vpp
 
-    # Late-window impulse VPP check (last 10 bars) to catch sudden buying/selling climax walls
+    # Late-window impulse VPP check (last 10 1m bars) to catch sudden buying/selling climax walls
     recent_bars = today_bars[-min(10, len(today_bars)):]
     rec_vol = sum(float(x.get("v") or 0.0) for x in recent_bars)
     rec_hi = max(float(x.get("h") or 0.0) for x in recent_bars)
-    rec_lo = min(float(x.get("l") or 0.0) for x in recent_bars if float(x.get("l") or 0.0) > 0.0) if any(float(x.get("l") or 0.0) > 0.0 for x in recent_bars) else 0.0
+    rec_lo = min((float(x.get("l") or 0.0) for x in recent_bars if float(x.get("l") or 0.0) > 0.0), default=0.0)
     rec_vpp = (rec_vol / max((rec_hi - rec_lo) * 100.0, 5.0)) if (rec_hi > 0.0 and rec_lo > 0.0) else vpp_today
     impulse_rel_vpp = max(rec_vpp / vpp_14d, (impulse_vpp / vpp_14d) if impulse_vpp > 0.0 else 0.0)
 
     er_today = abs(t_close - t_open) / max(abs_body_sum, s7.EPS)
     eff_min_rvol = float(min_rvol or 1.5)
-    dyn_floor = round(max(0.80, min(eff_min_rvol, eff_min_rvol * rel_vpp)), 2)
+    eff_rel_vpp_max = float(rel_vpp_max if rel_vpp_max is not None else 0.85)
+
+    # Clean dynamic RVOL floor (0.75x..1.15x scaling with Rel-VPP — avoids the 1.5*rel_vpp mean-vs-median vise!)
+    dyn_floor = round(max(0.75, min(1.15, eff_min_rvol * rel_vpp * 0.85)), 2)
 
     # Rule A: Thin-Book Institutional Vacuum (catches ANGELONE-style stealth markup before ATR exhaustion)
-    eff_rel_vpp_max = float(rel_vpp_max if rel_vpp_max is not None else 0.85)
-    is_vacuum = (
-        rvol_cum < eff_min_rvol
-        and rvol_cum >= dyn_floor
-        and rel_vpp <= eff_rel_vpp_max
-        and atr_mult_for_15x >= 0.65
-        and atr_used_pct <= 68.0
-        and er_today >= 0.35
-        and (pullback_absorb_ratio >= 0.80 or counter_bar_pct <= 0.35)
-    )
+    d_rvol_band = (rvol_cum < eff_min_rvol) and (rvol_cum >= dyn_floor)
+    d_rel_vpp = (rel_vpp <= eff_rel_vpp_max)
+    d_atr_fuel = (atr_mult_for_15x >= 0.55) and (atr_used_pct <= 75.0)
+    d_er5m_hold = (er_today >= 0.35) and (hold_pos >= 0.55) and (pullback_absorb_ratio >= 0.80 or counter_bar_pct <= 0.45)
+    is_vacuum = d_rvol_band and d_rel_vpp and d_atr_fuel and d_er5m_hold
 
     # Rule B: Late Climax / Distribution Wall (blocks chasing after ATR burned + VPP spikes)
     is_climax = (
@@ -393,11 +479,16 @@ def compute_vpp_metrics(
         "pullback_absorb_ratio": round(pullback_absorb_ratio, 2),
         "counter_bar_pct": round(counter_bar_pct, 2),
         "er_today": round(er_today, 2),
+        "hold_pos": round(hold_pos, 2),
         "impulse_rel_vpp": round(impulse_rel_vpp, 2),
         "dynamic_rvol_floor": dyn_floor,
         "is_vacuum_candidate": bool(is_vacuum),
         "is_climax_wall": bool(is_climax),
         "vpp_tag": tag,
+        "_diag_rvol_band": bool(d_rvol_band),
+        "_diag_rel_vpp": bool(d_rvol_band and d_rel_vpp),
+        "_diag_atr_fuel": bool(d_rvol_band and d_rel_vpp and d_atr_fuel),
+        "_diag_er5m_hold": bool(is_vacuum),
     }
 
 
@@ -544,6 +635,11 @@ def print_vpp_ab_report(base_trades, vacuum_extra_trades, args, vpp_funnel=None)
         p_tot = int(vpp_funnel.get("all10_passed", 0)) + int(vpp_funnel.get("p1_9of10_passed", 0))
         print(
             f"\n--- VPP_VACUUM FUNNEL (ALL SESSIONS | {vac_times_lbl} IST | Rel-VPP <= {vac_rel_max:.2f}x) ---\n"
+            f"  Raw-VPP Gate: Scanned {vpp_funnel.get('vpp_scanned', 0)} -> "
+            f"RVOL Band: {vpp_funnel.get('diag_rvol_band', 0)} -> "
+            f"RelVPP<={vac_rel_max:.2f}: {vpp_funnel.get('diag_rel_vpp', 0)} -> "
+            f"ATR Fuel: {vpp_funnel.get('diag_atr_fuel', 0)} -> "
+            f"5m ER/Hold (Raw Vacuum): {vpp_funnel.get('raw_vacuum', 0)}\n"
             f"  Raw Vacuum: {vpp_funnel.get('raw_vacuum', 0)} -> "
             f"Stage-1 Qual: {vpp_funnel.get('stage1_qualified', 0)} -> "
             f"Playable: {vpp_funnel.get('stage2_playable', 0)} -> "
@@ -1343,10 +1439,15 @@ def run_backtest(args):
                 except Exception:
                     continue
 
+    # Pre-index all 1m bars by session ONCE for fast O(prior_sessions) causal slicing (~10x faster replay!)
+    indexed_b1m = {sym: _index_bars_by_session(b1m) for sym, (_, b1m, _, _) in bundles.items()}
+    nifty_indexed = _index_bars_by_session(nifty_b1m) if nifty_b1m else None
+    breadth_indexed = {bsym: _index_bars_by_session(bb1m) for bsym, (_, bb1m, _, _) in breadth_bundles.items()}
+
     f_str, t_str = start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
     all_sessions = sorted({
-        b["sess"] for (_, b1m, _, _) in bundles.values() for b in b1m
-        if f_str <= b["sess"] <= t_str
+        s for (s_list, _) in indexed_b1m.values() for s in s_list
+        if f_str <= s <= t_str
     })
     if not all_sessions:
         print(f"[!] No trading sessions found between {f_str} and {t_str}.")
@@ -1360,6 +1461,7 @@ def run_backtest(args):
 
     # Shared option 1m bar cache across sessions (fetches each unique option key at most ONCE!)
     opt_bars_cache = {}
+    opt_indexed_cache = {}
 
     def _ensure_opt_bars(opt_keys):
         missing = [ok for ok in opt_keys if ok and ok not in opt_bars_cache]
@@ -1377,6 +1479,7 @@ def run_backtest(args):
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(missing)))) as ex_o:
             for ok, obars in ex_o.map(_fetch_one, missing):
                 opt_bars_cache[ok] = obars
+                opt_indexed_cache[ok] = _index_bars_by_session(obars)
 
     all_trades = []
     all_vpp_vacuum_trades = []
@@ -1387,6 +1490,10 @@ def run_backtest(args):
         "scan_times": list(vac_scan_times),
         "rel_vpp_max": vac_rel_max,
         "allow_p1_9of10": vac_allow_p1,
+        "vpp_scanned": 0,
+        "diag_rvol_band": 0,
+        "diag_rel_vpp": 0,
+        "diag_atr_fuel": 0,
         "raw_vacuum": 0,
         "stage1_qualified": 0,
         "stage2_playable": 0,
@@ -1413,14 +1520,17 @@ def run_backtest(args):
         # ------------------------------------------------------------------
         # PHASE 1: STRICTLY CAUSAL SCAN AT --scan-time (ZERO LOOK-AHEAD!)
         # ------------------------------------------------------------------
-        nifty_ctx_scan = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, scan_min)
+        nifty_ctx_scan = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, scan_min, nifty_indexed=nifty_indexed)
         day_all_scan = []
         day_quals_scan = []
         causal_b1m_by_sym = {}
 
         for sym, (_, b1m, dctx, tmeta) in bundles.items():
-            b_scan = _slice_bars_causal(b1m, sess, scan_min)
-            if not any(b["sess"] == sess for b in b_scan):
+            idx_b = indexed_b1m[sym]
+            if sess not in idx_b[1]:
+                continue
+            b_scan = _slice_indexed_causal(idx_b, sess, scan_min)
+            if not b_scan or b_scan[-1]["sess"] != sess:
                 continue
             causal_b1m_by_sym[sym] = b_scan
             ev = s7.evaluate_symbol_session(
@@ -1452,8 +1562,11 @@ def run_backtest(args):
         if args.mode == "INDEX_OPTIONS" and breadth_bundles:
             bw_rows = []
             for bsym, (_, bb1m, bdctx, btmeta) in breadth_bundles.items():
-                bb_scan = _slice_bars_causal(bb1m, sess, scan_min)
-                if not any(b["sess"] == sess for b in bb_scan):
+                bidx = breadth_indexed.get(bsym)
+                if not bidx or sess not in bidx[1]:
+                    continue
+                bb_scan = _slice_indexed_causal(bidx, sess, scan_min)
+                if not bb_scan or bb_scan[-1]["sess"] != sess:
                     continue
                 bev = s7.evaluate_symbol_session(
                     bsym, bb_scan, sess, mode="STOCK_FNO", orb_min=args.orb_min,
@@ -1504,13 +1617,12 @@ def run_backtest(args):
         ev_atr_by_sym = {}
         if args.mode in ("STOCK_FNO", "CASH_EQUITY"):
             ev_atr_by_sym = {str(r.get("symbol") or ""): float(r.get("daily_atr14") or 0.0) for r in day_all_scan}
-            for sym, b_scan in causal_b1m_by_sym.items():
+            for sym in causal_b1m_by_sym.keys():
                 _, _, dctx_s, _ = bundles[sym]
-                atr_d = ev_atr_by_sym.get(sym, 0.0)
-                if atr_d <= 0.0 and isinstance(dctx_s, dict):
-                    atr_d = float((dctx_s.get(sess) or {}).get("atr14") or 0.0)
+                atr_d = _get_causal_daily_atr14(dctx_s, sess, ev_atr_by_sym.get(sym, 0.0))
                 vpp_by_sym[sym] = compute_vpp_metrics(
-                    b_scan, sess, scan_min, daily_atr14=atr_d, min_rvol=eff_min_rvol, rel_vpp_max=vac_rel_max,
+                    None, sess, scan_min, daily_atr14=atr_d, min_rvol=eff_min_rvol,
+                    rel_vpp_max=vac_rel_max, by_sess_indexed=indexed_b1m[sym],
                 )
             for qrow in day_quals_scan:
                 sym = str(qrow.get("symbol") or "")
@@ -1611,8 +1723,8 @@ def run_backtest(args):
                         band = row_band_map.get(sym) or []
                         if band:
                             bars_by_k = {
-                                kv: _slice_bars_causal(opt_bars_cache.get(ok, []), sess, eff_s_min)
-                                for kv, ok in band if opt_bars_cache.get(ok)
+                                kv: _slice_indexed_causal(opt_indexed_cache[ok], sess, eff_s_min)
+                                for kv, ok in band if opt_indexed_cache.get(ok)
                             }
                             row["uoa_ctx"] = s7.compute_intraday_uoa_metrics(
                                 bars_by_k, b_scan, sess,
@@ -1623,9 +1735,9 @@ def run_backtest(args):
                                 cutoff_min=eff_s_min, lookback_days=uoa_lookback,
                             )
                         ok_sel = str(si.get("opt_key") or "")
-                        if ok_sel and opt_bars_cache.get(ok_sel):
-                            ob_scan = _slice_bars_causal(opt_bars_cache[ok_sel], sess, eff_s_min)
-                            day_ob_scan = [b for b in ob_scan if b["sess"] == sess and float(b.get("c") or 0.0) > 0.0]
+                        if ok_sel and opt_indexed_cache.get(ok_sel):
+                            ob_day_all = opt_indexed_cache[ok_sel][1].get(sess) or []
+                            day_ob_scan = [b for b in ob_day_all if int(b.get("min") or 0) <= eff_s_min and float(b.get("c") or 0.0) > 0.0]
                             if day_ob_scan:
                                 real_ltp = float(day_ob_scan[-1]["c"])
                                 otype = str(si.get("opt_type") or ("CE" if row.get("side") == "LONG" else "PE"))
@@ -1752,11 +1864,11 @@ def run_backtest(args):
 
                 out_trades = []
                 untrig_cnt = 0
-                nifty_ctx_eod = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, eod_min)
+                nifty_ctx_eod = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, eod_min, nifty_indexed=nifty_indexed)
                 for pick in picks:
                     sym = pick["symbol"]
                     _, full_b1m, dctx, tmeta = bundles[sym]
-                    b_eod = _slice_bars_causal(full_b1m, sess, eod_min)
+                    b_eod = _slice_indexed_causal(indexed_b1m[sym], sess, eod_min)
                     eod_rvol_fl = (rvol_floor_by_sym or {}).get(sym, eff_min_rvol)
                     eod_ev = s7.evaluate_symbol_session(
                         sym, b_eod, sess, mode=args.mode, orb_min=args.orb_min,
@@ -1841,59 +1953,88 @@ def run_backtest(args):
                     tb_v = vpp_funnel["by_time"][vt_str]
 
                     if vt_min == scan_min:
-                        causal_b1m_v = causal_b1m_by_sym
-                        nifty_ctx_v = nifty_ctx_scan
                         vpp_map_v = vpp_by_sym
                         skip_syms_v = already_taken_syms | base_qual_syms_scan
                     else:
-                        causal_b1m_v = {}
                         vpp_map_v = {}
-                        for sym, (_, b1m_s, dctx_s, _) in bundles.items():
-                            b_v = _slice_bars_causal(b1m_s, sess, vt_min)
-                            if not any(b["sess"] == sess for b in b_v):
+                        for sym, (_, _, dctx_s, _) in bundles.items():
+                            idx_b = indexed_b1m[sym]
+                            if sess not in idx_b[1]:
                                 continue
-                            causal_b1m_v[sym] = b_v
-                            atr_d = ev_atr_by_sym.get(sym, 0.0)
-                            if atr_d <= 0.0 and isinstance(dctx_s, dict):
-                                atr_d = float((dctx_s.get(sess) or {}).get("atr14") or 0.0)
+                            atr_d = _get_causal_daily_atr14(dctx_s, sess, ev_atr_by_sym.get(sym, 0.0))
                             vpp_map_v[sym] = compute_vpp_metrics(
-                                b_v, sess, vt_min, daily_atr14=atr_d, min_rvol=eff_min_rvol, rel_vpp_max=vac_rel_max,
+                                None, sess, vt_min, daily_atr14=atr_d, min_rvol=eff_min_rvol,
+                                rel_vpp_max=vac_rel_max, by_sess_indexed=idx_b,
                             )
-                        nifty_ctx_v = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, vt_min)
                         skip_syms_v = set(already_taken_syms)
 
-                    raw_vac_syms = [
-                        sym for sym, vctx in vpp_map_v.items()
-                        if sym not in skip_syms_v and vctx.get("is_vacuum_candidate")
-                    ]
+                    raw_vac_syms = []
+                    for sym, vctx in vpp_map_v.items():
+                        if sym in skip_syms_v or not vctx.get("ready"):
+                            continue
+                        vpp_funnel["vpp_scanned"] += 1
+                        if vctx.get("_diag_rvol_band"):
+                            vpp_funnel["diag_rvol_band"] += 1
+                        if vctx.get("_diag_rel_vpp"):
+                            vpp_funnel["diag_rel_vpp"] += 1
+                        if vctx.get("_diag_atr_fuel"):
+                            vpp_funnel["diag_atr_fuel"] += 1
+                        if vctx.get("is_vacuum_candidate"):
+                            raw_vac_syms.append(sym)
+
                     vpp_funnel["raw_vacuum"] += len(raw_vac_syms)
                     tb_v["raw_vacuum"] += len(raw_vac_syms)
                     if not raw_vac_syms:
                         continue
 
-                    # Lazily build strictly causal Market Regime at vt_min (zero leakage from earlier/later minutes!)
+                    # Lazily build strictly causal Market Regime at vt_min (fast 7-field breadth + slices ONLY for vacuum syms!)
                     if vt_min == scan_min:
+                        causal_b1m_v = causal_b1m_by_sym
+                        nifty_ctx_v = nifty_ctx_scan
                         regime_ctx_v = regime_ctx
                     else:
+                        nifty_ctx_v = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, vt_min, nifty_indexed=nifty_indexed)
                         day_all_v = []
-                        for rsym, b_v in causal_b1m_v.items():
-                            _, _, rdctx, rtmeta = bundles[rsym]
-                            rev = s7.evaluate_symbol_session(
-                                rsym, b_v, sess, mode=args.mode, orb_min=args.orb_min,
-                                exit_style=ex_style, daily_ctx=rdctx, target_meta=rtmeta,
-                                capital=args.capital, risk_pct_cap=args.risk_pct,
-                                min_rvol=eff_min_rvol, min_atr_pct=args.min_atr_pct,
-                                audit_action="report", audit_start_min=audit_start_min,
-                                live_audit=False, nifty_ctx=nifty_ctx_v,
-                                max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
-                                strategy=args.strategy, time_stop_min=args.time_stop_min,
-                                allow_trap_reversal=args.allow_trap_reversal,
-                                min_pillar_score=min_p_score, friction_pct=args.friction_pct,
-                                expiry_choice=expiry_choice, max_gap_atr=eff_max_gap_atr,
-                            )
-                            if rev:
-                                day_all_v.append(rev)
+                        for rsym, (_, _, rdctx, rtmeta) in bundles.items():
+                            t_all = indexed_b1m[rsym][1].get(sess)
+                            if not t_all:
+                                continue
+                            t_sub = [b for b in t_all if int(b.get("min") or 0) <= vt_min]
+                            if not t_sub:
+                                continue
+                            ltp_v = float(t_sub[-1].get("c") or 0.0)
+                            open_v = float(t_sub[0].get("o") or ltp_v)
+                            if ltp_v <= 0.0:
+                                continue
+                            pv_sum = 0.0
+                            v_sum = 0.0
+                            for tb in t_sub:
+                                bv_i = float(tb.get("v") or 0.0)
+                                tp_i = (float(tb.get("h") or ltp_v) + float(tb.get("l") or ltp_v) + float(tb.get("c") or ltp_v)) / 3.0
+                                pv_sum += tp_i * bv_i
+                                v_sum += bv_i
+                            vw_v = (pv_sum / v_sum) if v_sum > 0.0 else ltp_v
+                            dinfo_v = (rdctx.get(sess) or {}) if isinstance(rdctx, dict) else {}
+                            pc_v = float(dinfo_v.get("prev_close") or open_v or ltp_v)
+                            day_chg_v = ((ltp_v - pc_v) / max(pc_v, s7.EPS)) * 100.0
+                            intra_chg_v = ((ltp_v - open_v) / max(open_v, s7.EPS)) * 100.0
+                            turn_cr_v = pv_sum / 1e7
+                            rv_v = float((vpp_map_v.get(rsym) or {}).get("rvol_cum") or 1.0)
+                            day_all_v.append({
+                                "symbol": rsym,
+                                "sector": str((rtmeta or {}).get("sector") or s7.get_stock_sector(rsym)),
+                                "ltp": ltp_v,
+                                "vwap": vw_v,
+                                "day_chg_pct": day_chg_v,
+                                "intra_chg_pct": intra_chg_v,
+                                "turnover_cr": turn_cr_v,
+                                "rvol": rv_v,
+                            })
                         regime_ctx_v = s7.compute_market_regime(day_all_v, nifty_ctx_v, sess) if day_all_v else regime_ctx
+                        causal_b1m_v = {
+                            sym: _slice_indexed_causal(indexed_b1m[sym], sess, vt_min)
+                            for sym in raw_vac_syms
+                        }
 
                     vac_cands = []
                     vac_floor_map = {}
@@ -1901,9 +2042,11 @@ def run_backtest(args):
                         vctx = vpp_map_v[sym]
                         _, _, dctx, tmeta = bundles[sym]
                         b_v = causal_b1m_v.get(sym) or []
-                        dyn_fl = float(vctx.get("dynamic_rvol_floor") or 0.85)
+                        if not b_v:
+                            continue
+                        dyn_fl = float(vctx.get("dynamic_rvol_floor") or 0.75)
                         # Small 5% tolerance absorbs 14d-vs-20d RVOL lookback rounding only after strict VPP gate passed
-                        eval_rvol_fl = max(0.75, min(dyn_fl, round(float(vctx.get("rvol_cum") or dyn_fl) * 0.95, 2)))
+                        eval_rvol_fl = max(0.70, min(dyn_fl, round(float(vctx.get("rvol_cum") or dyn_fl) * 0.95, 2)))
                         ev_v = s7.evaluate_symbol_session(
                             sym, b_v, sess, mode=args.mode, orb_min=args.orb_min,
                             exit_style=ex_style, daily_ctx=dctx, target_meta=tmeta,
@@ -1977,9 +2120,11 @@ def run_backtest(args):
             strike_rows = []
             for st_meta in strike_targets:
                 ok = str(st_meta.get("instrument_key") or "")
-                sb_full = opt_bars_cache.get(ok) or []
-                sb_scan = _slice_bars_causal(sb_full, sess, scan_min)
-                if not any(b["sess"] == sess for b in sb_scan):
+                oidx = opt_indexed_cache.get(ok)
+                if not oidx or sess not in oidx[1]:
+                    continue
+                sb_scan = _slice_indexed_causal(oidx, sess, scan_min)
+                if not sb_scan or sb_scan[-1]["sess"] != sess:
                     continue
                 usym = str(st_meta.get("underlying_symbol") or "")
                 uev = idx_eval_by_sym.get(usym)
@@ -2013,13 +2158,13 @@ def run_backtest(args):
             both_uids = set(dual["both_keys"])
 
             # PHASE 2: Forward EOD Resolution on Real Option 1m Candles
-            nifty_ctx_eod = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, eod_min)
+            nifty_ctx_eod = _slice_nifty_ctx_causal(nifty_b1m, nifty_daily_ctx, sess, eod_min, nifty_indexed=nifty_indexed)
             u_eod_cache = {}
             for pick in picks:
                 usym = str(pick.get("underlying_symbol") or "")
                 if usym not in u_eod_cache and usym in bundles:
-                    _, u_full, u_dctx, u_tmeta = bundles[usym]
-                    u_b_eod = _slice_bars_causal(u_full, sess, eod_min)
+                    _, _, u_dctx, u_tmeta = bundles[usym]
+                    u_b_eod = _slice_indexed_causal(indexed_b1m[usym], sess, eod_min)
                     u_eod_cache[usym] = s7.evaluate_symbol_session(
                         usym, u_b_eod, sess, mode="INDEX_OPTIONS", orb_min=args.orb_min,
                         exit_style=ex_style, daily_ctx=u_dctx, target_meta=u_tmeta,
@@ -2043,7 +2188,7 @@ def run_backtest(args):
                 si_p = pick.get("strike_info") or {}
                 po_idx = si_p.get("payoff_opt") if isinstance(si_p.get("payoff_opt"), dict) else {}
                 ok_p = str(si_p.get("opt_key") or "")
-                day_ob_eod = [b for b in (opt_bars_cache.get(ok_p) or []) if b["sess"] == sess and int(b["min"]) <= eod_min]
+                day_ob_eod = [b for b in ((opt_indexed_cache.get(ok_p) or ([], {}))[1].get(sess) or []) if int(b["min"]) <= eod_min]
                 ent_m = _parse_hhmm_min(u_et, -1)
                 ext_m = _parse_hhmm_min(str(u_eod.get("exit_time") or ""), -1) if u_eod.get("exit_time") else -1
                 if ext_m > 0 and ext_m <= scan_min:
