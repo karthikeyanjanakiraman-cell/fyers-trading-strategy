@@ -58,8 +58,13 @@ on:
         required: false
         default: true
         type: boolean
+      vpp_test:
+        description: 'Run VPP (Volume-Per-Paise) & Paise-to-1.5x-RVOL Head-to-Head A/B Benchmark'
+        required: false
+        default: true
+        type: boolean
       track_symbol:
-        description: 'Optional Symbol Filter (e.g. SENSEX,BANKNIFTY or NYKAA,BPCL)'
+        description: 'Optional Symbol Filter (e.g. SENSEX,BANKNIFTY or ANGELONE,NYKAA)'
         required: false
         default: ''
         type: string
@@ -95,16 +100,17 @@ jobs:
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
-          INPUT_MODE: ${{ inputs.trading_mode }}
-          PARAM_START_DATE: ${{ inputs.start_date }}
-          PARAM_END_DATE: ${{ inputs.end_date }}
-          PARAM_SCAN_TIME: ${{ inputs.scan_time }}
-          PARAM_EOD_TIME: ${{ inputs.eod_time }}
-          PARAM_LIST_FILTER: ${{ inputs.list_filter }}
-          PARAM_WIN_R: ${{ inputs.win_r }}
-          PARAM_EXPIRY: ${{ inputs.expiry }}
-          PARAM_UOA_FILTER: ${{ inputs.uoa_filter }}
-          PARAM_TRACK: ${{ inputs.track_symbol }}
+          INPUT_MODE: ${{ github.event.inputs.trading_mode || inputs.trading_mode }}
+          PARAM_START_DATE: ${{ github.event.inputs.start_date || inputs.start_date }}
+          PARAM_END_DATE: ${{ github.event.inputs.end_date || inputs.end_date }}
+          PARAM_SCAN_TIME: ${{ github.event.inputs.scan_time || inputs.scan_time }}
+          PARAM_EOD_TIME: ${{ github.event.inputs.eod_time || inputs.eod_time }}
+          PARAM_LIST_FILTER: ${{ github.event.inputs.list_filter || inputs.list_filter }}
+          PARAM_WIN_R: ${{ github.event.inputs.win_r || inputs.win_r }}
+          PARAM_EXPIRY: ${{ github.event.inputs.expiry || inputs.expiry }}
+          PARAM_UOA_FILTER: ${{ github.event.inputs.uoa_filter || inputs.uoa_filter }}
+          PARAM_VPP_TEST: ${{ github.event.inputs.vpp_test || inputs.vpp_test }}
+          PARAM_TRACK: ${{ github.event.inputs.track_symbol || inputs.track_symbol }}
         run: |
           set -euo pipefail
 
@@ -152,6 +158,12 @@ jobs:
             EXTRA_ARGS+=("--uoa-filter")
           fi
 
+          if [ "$PARAM_VPP_TEST" = "false" ]; then
+            EXTRA_ARGS+=("--no-vpp-test")
+          else
+            EXTRA_ARGS+=("--vpp-test")
+          fi
+
           if [ -n "$PARAM_TRACK" ]; then
             EXTRA_ARGS+=("--track" "$PARAM_TRACK")
           fi
@@ -182,7 +194,7 @@ jobs:
             {
               echo "## System 7 v3 Backtest — \`$MODE\`"
               echo '```text'
-              tail -n 80 "$LOG_FILE"
+              tail -n 120 "$LOG_FILE"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
 
