@@ -208,3 +208,4 @@ __marimo__/
 
 # System 7 ephemeral daily cache
 .system7_cache/
+.system7_alerted/
