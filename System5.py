@@ -146,6 +146,11 @@ DEFAULT_BREAKAWAY_MAX_GAP_ATR = 1.00 # Crabel (1990) / Bellafiore: gaps > 1.0x D
 DEFAULT_RISK_PCT = 1.0            # Exact 1.0% account risk per trade
 DEFAULT_CAPITAL = 500000.0
 DEFAULT_WORKERS = 12
+DEFAULT_CACHE_DIR = ".system7_cache"
+BASELINE_CACHE_SCHEMA_VERSION = 1
+DEFAULT_WATCH_UNTIL = "10:35"
+DEFAULT_PREFILTER_RVOL_FACTOR = 0.72
+VALID_CLI_MODES = ("STOCK_FNO", "CASH_EQUITY", "INDEX_OPTIONS", "BOTH")
 
 # Volatility-honest structural SL bounds (auto-scales lots so exact rupee risk stays strictly 1%!)
 SL_PROFILES = {
@@ -989,6 +994,607 @@ def fetch_upstox_candles(instrument_key: str, interval: str, from_d: date, to_d:
     return out
 
 
+# ==============================================================================
+# 2B. FAST INTRADAY FETCH, BATCH QUOTES & EPHEMERAL DAILY BASELINE / UOA CACHE
+# ==============================================================================
+_BASELINE_MEM_CACHE = {}
+_UOA_HIST_MEM_CACHE = {}
+_ALERTED_MEM_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def fetch_upstox_intraday_candles(instrument_key: str, interval: str = "1minute",
+                                  target_d=None, cutoff_dt=None):
+    """Fetch ONLY today's intraday OHLCV bars (1 lightweight Upstox v2 call — zero historical chunks)."""
+    if not instrument_key or not get_upstox_token():
+        return []
+    enc_k = urllib.parse.quote(instrument_key, safe="")
+    url_i = f"{API_HOST}/v2/historical-candle/intraday/{enc_k}/{interval}"
+    js_i = _upstox_get_json(url_i, timeout=16, retries=2)
+    raw_rows = ((js_i.get("data") or {}).get("candles") or []) if isinstance(js_i, dict) else []
+    if not raw_rows:
+        return []
+
+    target_s = target_d.strftime("%Y-%m-%d") if isinstance(target_d, date) else ""
+    parsed = {}
+    for row in raw_rows:
+        if len(row) < 6:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00")).astimezone(IST).replace(tzinfo=None)
+        except Exception:
+            continue
+        if target_s and dt.strftime("%Y-%m-%d") != target_s:
+            continue
+        if cutoff_dt is not None and dt >= cutoff_dt:
+            continue
+        m = dt.hour * 60 + dt.minute
+        if m < SESSION_OPEN_MIN or m >= SESSION_CLOSE_MIN:
+            continue
+        parsed[dt] = (
+            float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5] or 0.0)
+        )
+
+    out = []
+    for dt in sorted(parsed.keys()):
+        bo, bh, bl, bc, bv = parsed[dt]
+        out.append({
+            "dt": dt,
+            "sess": dt.strftime("%Y-%m-%d"),
+            "min": dt.hour * 60 + dt.minute,
+            "o": bo, "h": bh, "l": bl, "c": bc, "v": bv,
+        })
+    return out
+
+
+def fetch_live_quotes_batch(instrument_keys, chunk_size: int = 120, timeout: int = 14):
+    """
+    Batch Upstox v2 /v2/market-quote/quotes fetcher (up to ~120 instruments per HTTP call).
+    Maps returned quote objects cleanly back to each requested instrument_key via instrument_token
+    (handling Upstox's 'NSE_EQ:RELIANCE' response keys vs 'NSE_EQ|INE...' request keys).
+    """
+    if not instrument_keys or not get_upstox_token():
+        return {}
+    uniq_keys = []
+    seen = set()
+    for k in instrument_keys:
+        ks = str(k or "").strip()
+        if ks and ks not in seen:
+            seen.add(ks)
+            uniq_keys.append(ks)
+    if not uniq_keys:
+        return {}
+
+    step = max(1, min(200, int(chunk_size or 120)))
+    chunks = [uniq_keys[i:i + step] for i in range(0, len(uniq_keys), step)]
+
+    def _fetch_chunk(ckeys):
+        qs = urllib.parse.urlencode({"instrument_key": ",".join(ckeys)})
+        js = _upstox_get_json(f"{API_HOST}/v2/market-quote/quotes?{qs}", timeout=timeout, retries=2)
+        data = (js.get("data") if isinstance(js, dict) else None) or {}
+        if not isinstance(data, dict):
+            return {}
+        by_tok = {}
+        for rk, q in data.items():
+            if not isinstance(q, dict):
+                continue
+            tok = str(q.get("instrument_token") or "").strip()
+            if tok:
+                by_tok[tok] = q
+            by_tok[str(rk).strip()] = q
+        matched = {}
+        for req_k in ckeys:
+            q = by_tok.get(req_k)
+            if q is None:
+                alt = req_k.replace("|", ":")
+                q = by_tok.get(alt)
+            if isinstance(q, dict):
+                matched[req_k] = q
+        return matched
+
+    out = {}
+    if len(chunks) == 1:
+        out.update(_fetch_chunk(chunks[0]))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex_q:
+            for part in ex_q.map(_fetch_chunk, chunks):
+                out.update(part)
+    return out
+
+
+def prune_stale_cache_files(cache_dir: str, keep_date_str: str) -> int:
+    """
+    Automatically delete ALL System 7 cache & alert-dedup files from earlier (or other) dates
+    so zero old .json.gz / .json records ever accumulate across days.
+    """
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return 0
+    keep_s = str(keep_date_str or "").strip()
+    removed = 0
+    pat = re.compile(r"^system7_(?:baseline|uoa|alerted)_(\d{4}-\d{2}-\d{2})\.json(?:\.gz)?(?:\.tmp)?$")
+    try:
+        for fn in os.listdir(cache_dir):
+            full_p = os.path.join(cache_dir, fn)
+            if not os.path.isfile(full_p):
+                continue
+            m = pat.match(fn)
+            if m:
+                if fn.endswith(".tmp") or (keep_s and m.group(1) != keep_s):
+                    try:
+                        os.remove(full_p)
+                        removed += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    if removed > 0:
+        print(f"[System 7 Cache] Auto-deleted {removed} earlier-day cache file(s) from {cache_dir} (keeping {keep_s}).", flush=True)
+    return removed
+
+
+def _pack_bars_1m_prior(bars_1m, target_date_str: str, max_sessions: int = 16):
+    """Compress strictly prior completed 1m bars (sess < target_date_str) into compact {sess: [[m,o,h,l,c,v], ...]}."""
+    if not bars_1m:
+        return {}
+    by_s = {}
+    for b in bars_1m:
+        s = str(b.get("sess") or "")
+        if not s or (target_date_str and s >= target_date_str):
+            continue
+        by_s.setdefault(s, []).append([
+            int(b["min"]),
+            float(b["o"]),
+            float(b["h"]),
+            float(b["l"]),
+            float(b["c"]),
+            float(b.get("v") or 0.0),
+        ])
+    keep_sess = sorted(by_s.keys())[-max_sessions:]
+    out = {}
+    for s in keep_sess:
+        rows = sorted(by_s[s], key=lambda x: x[0])
+        out[s] = rows
+    return out
+
+
+def _unpack_bars_1m(packed_by_sess):
+    """Reconstruct exact System 7 bar dicts from compact {sess: [[m,o,h,l,c,v], ...]}."""
+    if not isinstance(packed_by_sess, dict) or not packed_by_sess:
+        return []
+    out = []
+    for s in sorted(packed_by_sess.keys()):
+        try:
+            yy, mo, dd = int(s[0:4]), int(s[5:7]), int(s[8:10])
+        except Exception:
+            continue
+        for row in (packed_by_sess.get(s) or []):
+            if len(row) < 6:
+                continue
+            m = int(row[0])
+            out.append({
+                "dt": datetime(yy, mo, dd, m // 60, m % 60),
+                "sess": s,
+                "min": m,
+                "o": float(row[1]),
+                "h": float(row[2]),
+                "l": float(row[3]),
+                "c": float(row[4]),
+                "v": float(row[5]),
+            })
+    return out
+
+
+def _merge_prior_and_intraday(prior_bars, intraday_bars):
+    """Merge cached prior-session bars with fresh today intraday bars without duplicates."""
+    if not intraday_bars:
+        return list(prior_bars or [])
+    if not prior_bars:
+        return list(intraday_bars)
+    intra_dates = {b["sess"] for b in intraday_bars}
+    merged = [b for b in prior_bars if b["sess"] not in intra_dates]
+    merged.extend(intraday_bars)
+    merged.sort(key=lambda b: (b["sess"], int(b["min"])))
+    return merged
+
+
+def _compute_rvol_baselines_from_packed(packed_by_sess, lookback_days: int = 14):
+    """
+    Precompute exact 14-day opening & 5-minute cumulative volume baselines from prior sessions
+    for our mathematically lossless Stage-1 batch quote prefilter.
+    """
+    if not isinstance(packed_by_sess, dict) or not packed_by_sess:
+        return {"avg_open15_vol": 0.0, "avg_open5_vol": 0.0, "cum_vol_by_slot": {}, "prev_close": 0.0}
+    sessions = sorted(packed_by_sess.keys())
+    prev_close = 0.0
+    last_rows = packed_by_sess.get(sessions[-1]) or []
+    if last_rows:
+        prev_close = float(last_rows[-1][4])
+
+    open15_vols = []
+    open5_vols = []
+    slot_sess_cums = {}
+    for s in sessions[-lookback_days:]:
+        rows = packed_by_sess.get(s) or []
+        v15 = 0.0
+        v5 = 0.0
+        slot_add = {}
+        for row in rows:
+            m = int(row[0])
+            v = float(row[5] or 0.0)
+            if SESSION_OPEN_MIN <= m < SESSION_OPEN_MIN + 15:
+                v15 += v
+            if SESSION_OPEN_MIN <= m < SESSION_OPEN_MIN + 5:
+                v5 += v
+            if SESSION_OPEN_MIN <= m < SESSION_CLOSE_MIN:
+                sl = min(SESSION_CLOSE_MIN, SESSION_OPEN_MIN + (((m - SESSION_OPEN_MIN) // 5) + 1) * 5)
+                slot_add[sl] = slot_add.get(sl, 0.0) + v
+        if v15 > 0.0:
+            open15_vols.append(v15)
+        if v5 > 0.0:
+            open5_vols.append(v5)
+        running = 0.0
+        for sl in range(SESSION_OPEN_MIN + 5, SESSION_CLOSE_MIN + 1, 5):
+            running += slot_add.get(sl, 0.0)
+            if running > 0.0:
+                slot_sess_cums.setdefault(sl, []).append(running)
+
+    avg_open15 = (sum(open15_vols) / float(len(open15_vols))) if open15_vols else 0.0
+    avg_open5 = (sum(open5_vols) / float(len(open5_vols))) if open5_vols else 0.0
+    cum_by_slot = {
+        str(sl): round(sum(vals) / float(len(vals)), 2)
+        for sl, vals in slot_sess_cums.items()
+        if vals
+    }
+    return {
+        "avg_open15_vol": round(avg_open15, 2),
+        "avg_open5_vol": round(avg_open5, 2),
+        "cum_vol_by_slot": cum_by_slot,
+        "prev_close": round(prev_close, 2),
+    }
+
+
+def _restore_universe_float_keys(univ_dict):
+    """Restore float strike keys in ce_keys/pe_keys/expiry_map after JSON deserialization."""
+    if not isinstance(univ_dict, dict):
+        return univ_dict
+
+    def _fix_map(d):
+        if not isinstance(d, dict):
+            return {}
+        out_m = {}
+        for k, v in d.items():
+            try:
+                out_m[float(k)] = v
+            except Exception:
+                pass
+        return out_m
+
+    for grp in ("stocks", "indices"):
+        for t in (univ_dict.get(grp) or []):
+            if not isinstance(t, dict):
+                continue
+            for fld in ("ce_keys", "pe_keys", "next_ce_keys", "next_pe_keys"):
+                if fld in t:
+                    t[fld] = _fix_map(t[fld])
+            if isinstance(t.get("expiry_map"), dict):
+                for _e, ed in t["expiry_map"].items():
+                    if isinstance(ed, dict):
+                        ed["ce_keys"] = _fix_map(ed.get("ce_keys"))
+                        ed["pe_keys"] = _fix_map(ed.get("pe_keys"))
+    return univ_dict
+
+
+def _baseline_file_path(cache_dir: str, target_date_str: str) -> str:
+    return os.path.join(cache_dir, f"system7_baseline_{target_date_str}.json.gz")
+
+
+def _uoa_cache_file_path(cache_dir: str, target_date_str: str) -> str:
+    return os.path.join(cache_dir, f"system7_uoa_{target_date_str}.json.gz")
+
+
+def _alerted_file_path(cache_dir: str, target_date_str: str) -> str:
+    return os.path.join(cache_dir, f"system7_alerted_{target_date_str}.json")
+
+
+def load_daily_baseline(cache_dir: str, target_date_str: str):
+    """Load today's Daily Pre-Market Baseline from RAM or gzip disk cache (strictly date-matched)."""
+    with _CACHE_LOCK:
+        mem = _BASELINE_MEM_CACHE.get(target_date_str)
+        if isinstance(mem, dict) and mem.get("date") == target_date_str:
+            return mem
+    if not cache_dir:
+        return None
+    fp = _baseline_file_path(cache_dir, target_date_str)
+    if not os.path.isfile(fp):
+        return None
+    try:
+        t0 = time.time()
+        with gzip.open(fp, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        if int(data.get("schema_version") or 0) != BASELINE_CACHE_SCHEMA_VERSION:
+            return None
+        if str(data.get("date") or "") != target_date_str:
+            return None
+        if isinstance(data.get("universe"), dict):
+            _restore_universe_float_keys(data["universe"])
+        with _CACHE_LOCK:
+            _BASELINE_MEM_CACHE.clear()
+            _BASELINE_MEM_CACHE[target_date_str] = data
+        n_syms = len(data.get("symbols") or {})
+        sz_mb = os.path.getsize(fp) / (1024.0 * 1024.0)
+        print(f"[System 7 Cache] Loaded today's baseline ({n_syms} instruments, {sz_mb:.1f} MB) in {time.time() - t0:.2f}s -> {fp}", flush=True)
+        return data
+    except Exception as e:
+        print(f"[System 7 Cache] [warn] Failed to read {fp} ({e}); will rebuild fresh.", flush=True)
+        return None
+
+
+def save_daily_baseline(cache_dir: str, target_date_str: str, baseline: dict) -> str:
+    """Persist today's Daily Baseline to gzipped cache file atomically (pruning older dates first)."""
+    if not cache_dir or not isinstance(baseline, dict):
+        return ""
+    os.makedirs(cache_dir, exist_ok=True)
+    prune_stale_cache_files(cache_dir, target_date_str)
+    fp = _baseline_file_path(cache_dir, target_date_str)
+    tmp_fp = fp + ".tmp"
+    try:
+        t0 = time.time()
+        with gzip.open(tmp_fp, "wt", encoding="utf-8", compresslevel=6) as fh:
+            json.dump(baseline, fh, separators=(",", ":"))
+        os.replace(tmp_fp, fp)
+        sz_mb = os.path.getsize(fp) / (1024.0 * 1024.0)
+        print(f"[System 7 Cache] Saved today's baseline ({sz_mb:.1f} MB) in {time.time() - t0:.2f}s -> {fp}", flush=True)
+        return fp
+    except Exception as e:
+        try:
+            if os.path.exists(tmp_fp):
+                os.remove(tmp_fp)
+        except Exception:
+            pass
+        print(f"[System 7 Cache] [warn] Could not save baseline cache ({e}).", flush=True)
+        return ""
+
+
+def build_daily_baseline(target_d: date, workers: int = DEFAULT_WORKERS, max_stocks: int = 0,
+                         cache_dir: str = DEFAULT_CACHE_DIR, save_to_disk: bool = True):
+    """
+    Build today's complete static Pre-Market Baseline ONCE per trading day:
+      - NSE + BSE Instrument Master Universe (218 NSE F&O stocks + 5 Indices incl. SENSEX)
+      - Strictly prior completed 1m history (last 16 sessions, sess < target_d)
+      - Strictly causal prior Daily context (ATR14, CPR, Virgin CPR, NR7, Noise20, EMA20, 14d ADV)
+      - Precomputed 14-day Opening & 5m-Slot Cumulative Volume Baselines for lossless live prefiltering
+    Zero look-ahead; mathematically 100% identical whether built at 09:05 IST or 10:15 IST!
+    """
+    target_date_str = target_d.strftime("%Y-%m-%d")
+    if cache_dir:
+        prune_stale_cache_files(cache_dir, target_date_str)
+
+    t0 = time.time()
+    univ = load_nse_universe(ref_date=target_d)
+    stocks_list = list(univ.get("stocks") or [])
+    if max_stocks > 0:
+        stocks_list = stocks_list[:max_stocks]
+    indices_list = list(univ.get("indices") or [])
+
+    prior_to = target_d - timedelta(days=1)
+    from_1m = target_d - timedelta(days=24)
+    from_daily = from_1m - timedelta(days=45)
+
+    # Collect unique (instrument_key, need_daily) jobs across NIFTY benchmark, all 5 indices (spot + fut), and all stocks
+    jobs = {}
+    nifty_key = FNO_INDEX_NAMES["NIFTY"]
+    jobs[nifty_key] = True
+    for idx_t in indices_list:
+        ik = str(idx_t.get("instrument_key") or "")
+        fk = str(idx_t.get("fut_key") or "")
+        if ik:
+            jobs[ik] = True
+        if fk:
+            jobs[fk] = True
+    for st_t in stocks_list:
+        ik = str(st_t.get("instrument_key") or "")
+        if ik:
+            jobs[ik] = True
+
+    print(
+        f"[System 7 Cache] Building daily baseline for {target_date_str} "
+        f"({len(stocks_list)} stocks + {len(indices_list)} indices = {len(jobs)} instruments, prior <= {prior_to})...",
+        flush=True,
+    )
+
+    def _fetch_prior_one(item):
+        ikey, need_daily = item
+        b1m = fetch_upstox_candles(ikey, "1minute", from_1m, prior_to, include_intraday=False)
+        packed = _pack_bars_1m_prior(b1m, target_date_str, max_sessions=16)
+        dctx = None
+        if need_daily:
+            bdaily = fetch_upstox_candles(ikey, "day", from_daily, prior_to, include_intraday=False)
+            dctx = compute_daily_atr_by_session(bdaily) if bdaily else None
+        rvol_base = _compute_rvol_baselines_from_packed(packed, lookback_days=14)
+        return ikey, {
+            "hist_1m": packed,
+            "daily_ctx": dctx,
+            "avg_open15_vol": rvol_base["avg_open15_vol"],
+            "avg_open5_vol": rvol_base["avg_open5_vol"],
+            "cum_vol_by_slot": rvol_base["cum_vol_by_slot"],
+            "prev_close": rvol_base["prev_close"],
+        }
+
+    symbols_map = {}
+    eff_workers = max(4, min(int(workers or DEFAULT_WORKERS), 20))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as ex_b:
+        for ikey, rec in ex_b.map(_fetch_prior_one, list(jobs.items())):
+            if rec and (rec.get("hist_1m") or rec.get("daily_ctx")):
+                symbols_map[ikey] = rec
+
+    nifty_entry = symbols_map.get(nifty_key) or {"hist_1m": {}, "daily_ctx": None}
+    baseline = {
+        "schema_version": BASELINE_CACHE_SCHEMA_VERSION,
+        "date": target_date_str,
+        "built_at_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+        "full_universe": (max_stocks == 0),
+        "universe": univ,
+        "nifty": {
+            "instrument_key": nifty_key,
+            "hist_1m": nifty_entry.get("hist_1m") or {},
+            "daily_ctx": nifty_entry.get("daily_ctx"),
+        },
+        "symbols": symbols_map,
+    }
+    with _CACHE_LOCK:
+        _BASELINE_MEM_CACHE.clear()
+        _BASELINE_MEM_CACHE[target_date_str] = baseline
+    print(
+        f"[System 7 Cache] Built baseline for {len(symbols_map)}/{len(jobs)} instruments in {time.time() - t0:.1f}s.",
+        flush=True,
+    )
+    if save_to_disk and cache_dir and max_stocks == 0:
+        save_daily_baseline(cache_dir, target_date_str, baseline)
+    return baseline
+
+
+def load_uoa_hist_cache(cache_dir: str, target_date_str: str) -> dict:
+    """Load today's per-contract Option UOA prior-day 1m history cache (strictly date-matched)."""
+    with _CACHE_LOCK:
+        mem = _UOA_HIST_MEM_CACHE.get(target_date_str)
+        if isinstance(mem, dict):
+            return mem
+    loaded = {}
+    if cache_dir:
+        fp = _uoa_cache_file_path(cache_dir, target_date_str)
+        if os.path.isfile(fp):
+            try:
+                with gzip.open(fp, "rt", encoding="utf-8") as fh:
+                    js = json.load(fh)
+                if isinstance(js, dict) and str(js.get("date") or "") == target_date_str and isinstance(js.get("contracts"), dict):
+                    loaded = dict(js["contracts"])
+            except Exception:
+                loaded = {}
+    with _CACHE_LOCK:
+        _UOA_HIST_MEM_CACHE.clear()
+        _UOA_HIST_MEM_CACHE[target_date_str] = loaded
+    return loaded
+
+
+def save_uoa_hist_cache(cache_dir: str, target_date_str: str, uoa_cache: dict):
+    """Save today's Option UOA prior-day history cache atomically (auto-pruned next day)."""
+    if not cache_dir or not isinstance(uoa_cache, dict) or not uoa_cache:
+        return
+    os.makedirs(cache_dir, exist_ok=True)
+    fp = _uoa_cache_file_path(cache_dir, target_date_str)
+    tmp_fp = fp + ".tmp"
+    try:
+        payload = {"schema_version": BASELINE_CACHE_SCHEMA_VERSION, "date": target_date_str, "contracts": uoa_cache}
+        with gzip.open(tmp_fp, "wt", encoding="utf-8", compresslevel=6) as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp_fp, fp)
+    except Exception:
+        try:
+            if os.path.exists(tmp_fp):
+                os.remove(tmp_fp)
+        except Exception:
+            pass
+
+
+def fetch_option_bars_cached(opt_key: str, from_uoa: date, target_d: date,
+                             include_intraday: bool, cutoff_dt, uoa_hist_cache, cache_lock):
+    """
+    Fetch option 1m bars using today's per-contract historical cache:
+      - Prior sessions (< target_d) are fetched at most ONCE per contract per day (always <=28d = 1 API chunk!),
+      - Subsequent polls / same-day runs fetch ONLY today's intraday 1m candles (1 tiny call!).
+    """
+    target_date_str = target_d.strftime("%Y-%m-%d")
+    if (not include_intraday) or (uoa_hist_cache is None):
+        return fetch_upstox_candles(opt_key, "1minute", from_uoa, target_d, include_intraday=include_intraday, cutoff_dt=cutoff_dt)
+
+    packed_prior = None
+    with cache_lock:
+        if opt_key in uoa_hist_cache:
+            packed_prior = uoa_hist_cache[opt_key]
+
+    if packed_prior is None:
+        prior_to = target_d - timedelta(days=1)
+        prior_bars_raw = fetch_upstox_candles(opt_key, "1minute", from_uoa, prior_to, include_intraday=False)
+        packed_prior = _pack_bars_1m_prior(prior_bars_raw, target_date_str, max_sessions=16)
+        with cache_lock:
+            uoa_hist_cache[opt_key] = packed_prior
+        prior_bars = _unpack_bars_1m(packed_prior)
+    else:
+        prior_bars = _unpack_bars_1m(packed_prior)
+
+    intra_bars = fetch_upstox_intraday_candles(opt_key, "1minute", target_d=target_d, cutoff_dt=cutoff_dt)
+    return _merge_prior_and_intraday(prior_bars, intra_bars)
+
+
+def load_alerted_signals(cache_dir: str, target_date_str: str) -> set:
+    """Load today's already-emailed signal signatures so watch polls & same-day reruns never spam duplicates."""
+    with _CACHE_LOCK:
+        if target_date_str in _ALERTED_MEM_CACHE:
+            return set(_ALERTED_MEM_CACHE[target_date_str])
+    loaded = set()
+    if cache_dir:
+        fp = _alerted_file_path(cache_dir, target_date_str)
+        if os.path.isfile(fp):
+            try:
+                with open(fp, "r", encoding="utf-8") as fh:
+                    js = json.load(fh)
+                if isinstance(js, dict) and str(js.get("date") or "") == target_date_str:
+                    loaded = set(js.get("signatures") or [])
+            except Exception:
+                loaded = set()
+    with _CACHE_LOCK:
+        _ALERTED_MEM_CACHE.clear()
+        _ALERTED_MEM_CACHE[target_date_str] = set(loaded)
+    return loaded
+
+
+def save_alerted_signals(cache_dir: str, target_date_str: str, alerted_set):
+    """Persist today's emailed signal signatures (auto-deleted next day by prune_stale_cache_files)."""
+    sigs = sorted(set(alerted_set or []))
+    with _CACHE_LOCK:
+        _ALERTED_MEM_CACHE.clear()
+        _ALERTED_MEM_CACHE[target_date_str] = set(sigs)
+    if not cache_dir:
+        return
+    os.makedirs(cache_dir, exist_ok=True)
+    fp = _alerted_file_path(cache_dir, target_date_str)
+    tmp_fp = fp + ".tmp"
+    try:
+        with open(tmp_fp, "w", encoding="utf-8") as fh:
+            json.dump({"date": target_date_str, "signatures": sigs}, fh, indent=2)
+        os.replace(tmp_fp, fp)
+    except Exception:
+        try:
+            if os.path.exists(tmp_fp):
+                os.remove(tmp_fp)
+        except Exception:
+            pass
+
+
+def compute_alert_signatures(selected, mode: str, top_list_n: int = DEFAULT_TOP_LIST_N, strike_rows=None):
+    """
+    Build deterministic alert signatures for active/pending Top-N signals so watch mode emails
+    immediately on ANY new qualifying symbol OR any WATCH (PENDING) -> TRIGGERED (ACTIVE/IN_TREND) upgrade.
+    """
+    valid_sel = [r for r in (selected or []) if isinstance(r, dict) and r.get("status")]
+    valid_strikes = [r for r in (strike_rows or []) if isinstance(r, dict) and r.get("status")]
+    use_strikes = (mode == "INDEX_OPTIONS") and (strike_rows is not None)
+    pool = valid_strikes if use_strikes else valid_sel
+    if not pool:
+        return set()
+    dual = build_dual_top5_lists(pool, top_k=max(1, int(top_list_n or DEFAULT_TOP_LIST_N)))
+    sigs = set()
+    for r in dual.get("combined_unique") or []:
+        st = str(r.get("status") or "")
+        if st not in ("ACTIVE", "PENDING", "IN_TREND", "TIME_VWAP_EXIT"):
+            continue
+        stage = "TRIGGERED" if st in ("ACTIVE", "IN_TREND") else "WATCH"
+        sigs.add(f"{mode}|{_row_uid(r)}|{stage}")
+    return sigs
+
+
 def _calc_dte_days(expiry_str: str, ref_sess: str = "") -> int:
     """Compute calendar days remaining to option expiry (strictly causal wrt ref_sess)."""
     if not expiry_str:
@@ -1429,26 +2035,10 @@ def build_index_option_strike_targets(
     return out, exp_info
 
 
-def fetch_live_option_quote(opt_key: str):
-    """
-    P5.2 Live Upstox Option Liquidity & Bid-Ask Spread Guard (<= 1.25%):
-    Fetches real-time option LTP, best bid/ask, spread %, OI & volume on the exact recommended strike.
-    """
-    if not opt_key or not get_upstox_token():
-        return None
-    qs = urllib.parse.urlencode({"instrument_key": opt_key})
-    js = _upstox_get_json(f"{API_HOST}/v2/market-quote/quotes?{qs}", timeout=10, retries=2)
-    data = (js.get("data") if isinstance(js, dict) else None) or {}
-    q = next(iter(data.values()), None) if isinstance(data, dict) else None
+def parse_option_quote_dict(q):
+    """Parse a raw Upstox v2 quote object into System 7 P5.2 spread/liquidity metrics (fail-closed)."""
     if not isinstance(q, dict):
-        # Fallback to Upstox LTP endpoint if full quote failed
-        js_ltp = _upstox_get_json(f"{API_HOST}/v2/market-quote/ltp?{qs}", timeout=8, retries=1)
-        data_ltp = (js_ltp.get("data") if isinstance(js_ltp, dict) else None) or {}
-        q_ltp = next(iter(data_ltp.values()), None) if isinstance(data_ltp, dict) else None
-        if isinstance(q_ltp, dict) and float(q_ltp.get("last_price") or 0.0) > 0.0:
-            q = {"last_price": q_ltp.get("last_price"), "oi": 0, "volume": 0, "depth": {}}
-        else:
-            return None
+        return None
     ltp = float(q.get("last_price") or 0.0)
     depth = q.get("depth") or {}
     buys = depth.get("buy") or []
@@ -1476,6 +2066,40 @@ def fetch_live_option_quote(opt_key: str):
         "liquid_ok": liquid_ok,
         "fallback_vehicle": "" if liquid_ok else "ILLIQUID — SKIP OPT",
     }
+
+
+def fetch_live_option_quotes_batch(opt_keys):
+    """Fetch P5.2 live option bid-ask spreads & OI for many strikes in 1 batch HTTP call."""
+    raw_map = fetch_live_quotes_batch(opt_keys, chunk_size=120, timeout=12)
+    out = {}
+    for k, q in raw_map.items():
+        parsed = parse_option_quote_dict(q)
+        if parsed is not None:
+            out[k] = parsed
+    return out
+
+
+def fetch_live_option_quote(opt_key: str):
+    """
+    P5.2 Live Upstox Option Liquidity & Bid-Ask Spread Guard (<= 1.25%):
+    Fetches real-time option LTP, best bid/ask, spread %, OI & volume on the exact recommended strike.
+    """
+    if not opt_key or not get_upstox_token():
+        return None
+    qs = urllib.parse.urlencode({"instrument_key": opt_key})
+    js = _upstox_get_json(f"{API_HOST}/v2/market-quote/quotes?{qs}", timeout=10, retries=2)
+    data = (js.get("data") if isinstance(js, dict) else None) or {}
+    q = next(iter(data.values()), None) if isinstance(data, dict) else None
+    if not isinstance(q, dict):
+        # Fallback to Upstox LTP endpoint if full quote failed
+        js_ltp = _upstox_get_json(f"{API_HOST}/v2/market-quote/ltp?{qs}", timeout=8, retries=1)
+        data_ltp = (js_ltp.get("data") if isinstance(js_ltp, dict) else None) or {}
+        q_ltp = next(iter(data_ltp.values()), None) if isinstance(data_ltp, dict) else None
+        if isinstance(q_ltp, dict) and float(q_ltp.get("last_price") or 0.0) > 0.0:
+            q = {"last_price": q_ltp.get("last_price"), "oi": 0, "volume": 0, "depth": {}}
+        else:
+            return None
+    return parse_option_quote_dict(q)
 
 
 def build_nifty_benchmark_ctx(bars_1m, daily_ctx=None):
@@ -1721,7 +2345,7 @@ def compute_market_regime(all_scan_rows, nifty_ctx, target_sess: str):
     }
 
 
-def fetch_live_derivatives_context(target, spot_px: float):
+def fetch_live_derivatives_context(target, spot_px: float, prefetched_fut_quote=None):
     """Fetch LIVE Upstox v2 Option Chain (OI Walls, PCR, Call/Put ΔOI) + Near-Month Futures OI."""
     if not target or not get_upstox_token() or spot_px <= 0.0:
         return None
@@ -1768,10 +2392,12 @@ def fetch_live_derivatives_context(target, spot_px: float):
             out["live"] = True
 
     if fut_key:
-        qs_f = urllib.parse.urlencode({"instrument_key": fut_key})
-        js_f = _upstox_get_json(f"{API_HOST}/v2/market-quote/quotes?{qs_f}", timeout=10, retries=2)
-        data_f = (js_f.get("data") if isinstance(js_f, dict) else None) or {}
-        q = next(iter(data_f.values()), None) if isinstance(data_f, dict) else None
+        q = prefetched_fut_quote if isinstance(prefetched_fut_quote, dict) else None
+        if q is None:
+            qs_f = urllib.parse.urlencode({"instrument_key": fut_key})
+            js_f = _upstox_get_json(f"{API_HOST}/v2/market-quote/quotes?{qs_f}", timeout=10, retries=2)
+            data_f = (js_f.get("data") if isinstance(js_f, dict) else None) or {}
+            q = next(iter(data_f.values()), None) if isinstance(data_f, dict) else None
         if isinstance(q, dict):
             foi = float(q.get("oi") or 0.0)
             fpoi = float(q.get("prev_oi") or q.get("oi_day_low") or 0.0)
@@ -7774,7 +8400,181 @@ def select_stage2_playable_pool(qual_rows, *, max_pool: int = DEFAULT_UOA_PRE_PO
     return pool, funnel
 
 
-def run_live_scan(args):
+def _fetch_symbol_bundle_from_baseline(target, baseline_symbols: dict, target_d: date, cutoff_dt=None):
+    """
+    Fast intraday-only bundle fetcher using today's pre-market baseline cache:
+      - Fetches ONLY today's intraday 1m bars (1 tiny HTTP call per stock, 2 per index),
+      - Merges with cached strictly prior 1m bars (sess < target_d) & cached daily_ctx,
+      - Falls back seamlessly to full _fetch_symbol_bundle if an instrument is missing from cache.
+    Mathematically 100% identical to _fetch_symbol_bundle!
+    """
+    t_out = dict(target)
+    spot_key = str(t_out.get("instrument_key") or "")
+    base_spot = (baseline_symbols or {}).get(spot_key)
+    from_1m_fb = target_d - timedelta(days=24)
+
+    used_fut = False
+    if str(t_out.get("kind") or "") == "INDEX":
+        if base_spot is not None:
+            spot_prior = _unpack_bars_1m(base_spot.get("hist_1m"))
+            spot_intra = fetch_upstox_intraday_candles(spot_key, "1minute", target_d=target_d, cutoff_dt=cutoff_dt)
+            spot_1m = _merge_prior_and_intraday(spot_prior, spot_intra)
+        else:
+            spot_1m = fetch_upstox_candles(spot_key, "1minute", from_1m_fb, target_d, include_intraday=True, cutoff_dt=cutoff_dt)
+        if spot_1m:
+            t_out["spot_ref_px"] = float(spot_1m[-1]["c"])
+            t_out["spot_1m"] = spot_1m
+
+        b1m_f = []
+        fut_k = str(t_out.get("fut_key") or "")
+        if fut_k:
+            base_fut = (baseline_symbols or {}).get(fut_k)
+            if base_fut is not None:
+                fut_prior = _unpack_bars_1m(base_fut.get("hist_1m"))
+                fut_intra = fetch_upstox_intraday_candles(fut_k, "1minute", target_d=target_d, cutoff_dt=cutoff_dt)
+                b1m_f = _merge_prior_and_intraday(fut_prior, fut_intra)
+            else:
+                b1m_f = fetch_upstox_candles(fut_k, "1minute", from_1m_fb, target_d, include_intraday=True, cutoff_dt=cutoff_dt)
+
+        spot_sess_set = {b["sess"] for b in spot_1m} if spot_1m else set()
+        fut_sess_set = {b["sess"] for b in b1m_f} if b1m_f else set()
+        fut_has_vol = any(float(b.get("v") or 0.0) > 0.0 for b in b1m_f) if b1m_f else False
+        fut_latest_ok = (not spot_sess_set) or (max(spot_sess_set) in fut_sess_set)
+        fut_coverage_ok = (not spot_sess_set) or (len(fut_sess_set) >= max(1, int(len(spot_sess_set) * 0.50)))
+        if len(b1m_f) >= 20 and fut_has_vol and fut_latest_ok and fut_coverage_ok:
+            use_key = fut_k
+            b1m = b1m_f
+            used_fut = True
+            t_out["data_source"] = "INDEX_FUTURES"
+        else:
+            use_key = spot_key
+            b1m = spot_1m
+            t_out["data_source"] = "INDEX_SPOT"
+
+        if len(b1m) < 20:
+            return None
+        daily_ctx = ((baseline_symbols or {}).get(use_key) or {}).get("daily_ctx") or ((base_spot or {}).get("daily_ctx"))
+        if not daily_ctx:
+            bdaily = fetch_upstox_candles(use_key, "day", from_1m_fb - timedelta(days=45), target_d - timedelta(days=1), include_intraday=False)
+            if (not bdaily) and used_fut:
+                bdaily = fetch_upstox_candles(spot_key, "day", from_1m_fb - timedelta(days=45), target_d - timedelta(days=1), include_intraday=False)
+            daily_ctx = compute_daily_atr_by_session(bdaily) if bdaily else None
+        return t_out["symbol"], b1m, daily_ctx, t_out
+
+    if base_spot is None:
+        return _fetch_symbol_bundle(target, from_1m_fb, target_d, True, cutoff_dt)
+
+    prior_bars = _unpack_bars_1m(base_spot.get("hist_1m"))
+    intra_bars = fetch_upstox_intraday_candles(spot_key, "1minute", target_d=target_d, cutoff_dt=cutoff_dt)
+    b1m = _merge_prior_and_intraday(prior_bars, intra_bars)
+    if len(b1m) < 20:
+        return None
+    return t_out["symbol"], b1m, base_spot.get("daily_ctx"), t_out
+
+
+def _evaluate_prefilter_from_quote(target, raw_quote, base_entry, orb_min: int, now_min: int,
+                                   min_rvol: float, rvol_factor: float = DEFAULT_PREFILTER_RVOL_FACTOR):
+    """
+    Mathematically Lossless Stage-1 Batch-Quote Prefilter:
+      Since cumulative intraday volume V_cum(t) >= V_open15 ALWAYS holds, a stock can ONLY be
+      safely skipped when V_cum(t) is below BOTH (factor * min_rvol * avg_open_vol) AND
+      (factor * min_rvol * min_slot_avg_cum_vol) with a 28% safety cushion (factor=0.72), AND
+      price movement is quiet. Fails OPEN on any missing quote or baseline field.
+      Simultaneously emits a complete live regime row (ltp, vwap, day_chg_pct, intra_chg_pct,
+      turnover_cr) so 218-stock Market Regime breadth & sector rankings stay 100% intact!
+    Returns (keep_for_intraday: bool, regime_row: dict or None).
+    """
+    sym = str(target.get("symbol") or "")
+    sec = str(target.get("sector") or get_stock_sector(sym))
+    if not isinstance(raw_quote, dict) or not isinstance(base_entry, dict):
+        return True, None
+
+    ltp = float(raw_quote.get("last_price") or 0.0)
+    if ltp <= 0.0:
+        return True, None
+    vwap = float(raw_quote.get("average_price") or 0.0) or ltp
+    vol = float(raw_quote.get("volume") or 0.0)
+    ohlc = raw_quote.get("ohlc") or {}
+    open_px = float(ohlc.get("open") or 0.0) or ltp
+    prev_close = float(ohlc.get("close") or 0.0) or float(base_entry.get("prev_close") or 0.0) or open_px
+    day_chg_pct = round(((ltp - prev_close) / max(prev_close, EPS)) * 100.0, 2) if prev_close > 0.0 else 0.0
+    intra_chg_pct = round(((ltp - open_px) / max(open_px, EPS)) * 100.0, 2) if open_px > 0.0 else day_chg_pct
+    turnover_cr = round((vwap * vol) / 1e7, 2) if vol > 0.0 else 0.0
+
+    avg_open = float(base_entry.get("avg_open5_vol" if int(orb_min) == 5 else "avg_open15_vol") or 0.0)
+    cum_map = base_entry.get("cum_vol_by_slot") or {}
+    eff_min = max(SESSION_OPEN_MIN, min(int(now_min), SESSION_CLOSE_MIN - 1))
+    slot_cur = min(SESSION_CLOSE_MIN, SESSION_OPEN_MIN + (((eff_min - SESSION_OPEN_MIN) // 5) + 1) * 5)
+    slot_prev = max(SESSION_OPEN_MIN + 5, slot_cur - 5)
+    c_cur = float(cum_map.get(str(slot_cur)) or 0.0)
+    c_prev = float(cum_map.get(str(slot_prev)) or 0.0)
+    avg_cum_safe = min(c_cur, c_prev) if (c_cur > 0.0 and c_prev > 0.0) else (c_prev or c_cur)
+
+    est_cum_rvol = round(vol / max(avg_cum_safe, EPS), 2) if (vol > 0.0 and avg_cum_safe > 0.0) else 0.0
+    regime_row = {
+        "symbol": sym,
+        "sector": sec,
+        "qualified": False,
+        "reject_reason": "Prefilter quiet RVOL",
+        "ltp": round(ltp, 2),
+        "vwap": round(vwap, 2),
+        "open_px": round(open_px, 2),
+        "day_chg_pct": day_chg_pct,
+        "intra_chg_pct": intra_chg_pct,
+        "turnover_cr": turnover_cr,
+        "rvol": est_cum_rvol,
+    }
+
+    if vol <= 0.0 or avg_open <= 0.0 or avg_cum_safe <= 0.0:
+        return True, regime_row
+
+    thresh_open = float(rvol_factor) * float(min_rvol) * avg_open
+    thresh_cum = float(rvol_factor) * float(min_rvol) * avg_cum_safe
+    if vol >= thresh_open or vol >= thresh_cum or abs(day_chg_pct) >= 2.0 or abs(intra_chg_pct) >= 1.5:
+        return True, regime_row
+    return False, regime_row
+
+
+def _fetch_index_breadth_from_quotes(stock_targets, baseline_symbols=None):
+    """Fetch 12-stock NIFTY/BANKNIFTY bellwether breadth in ONE single batch Upstox quote call (~0.2s)."""
+    want = set(INDEX_BREADTH_BELLWETHERS)
+    picked = [t for t in (stock_targets or []) if str(t.get("symbol") or "").upper() in want]
+    if not picked:
+        return []
+    keys = [str(t.get("instrument_key") or "") for t in picked if t.get("instrument_key")]
+    qmap = fetch_live_quotes_batch(keys, chunk_size=50, timeout=10)
+    out = []
+    for t in picked:
+        ik = str(t.get("instrument_key") or "")
+        q = qmap.get(ik)
+        if not isinstance(q, dict):
+            continue
+        ltp = float(q.get("last_price") or 0.0)
+        if ltp <= 0.0:
+            continue
+        vwap = float(q.get("average_price") or 0.0) or ltp
+        vol = float(q.get("volume") or 0.0)
+        ohlc = q.get("ohlc") or {}
+        open_px = float(ohlc.get("open") or 0.0) or ltp
+        prev_c = float(ohlc.get("close") or 0.0) or float(((baseline_symbols or {}).get(ik) or {}).get("prev_close") or 0.0) or open_px
+        chg_pct = ((ltp - prev_c) / max(prev_c, EPS)) * 100.0 if prev_c > 0.0 else 0.0
+        intra_pct = ((ltp - open_px) / max(open_px, EPS)) * 100.0 if open_px > 0.0 else chg_pct
+        turn_cr = (vwap * vol) / 1e7 if vol > 0.0 else 0.0
+        sym = str(t.get("symbol") or "")
+        out.append({
+            "symbol": sym,
+            "sector": str(t.get("sector") or get_stock_sector(sym)),
+            "ltp": round(ltp, 2),
+            "vwap": round(vwap, 2),
+            "day_chg_pct": round(chg_pct, 2),
+            "intra_chg_pct": round(intra_pct, 2),
+            "turnover_cr": round(turn_cr, 2),
+            "rvol": 1.0,
+        })
+    return out
+
+
+def run_live_scan(args, preloaded_baseline=None, preloaded_uoa_cache=None, alerted_set=None):
     if not get_upstox_token():
         print(f"[System 7] [ERROR] Set {ENV_UPSTOX_TOKEN} (or {ENV_FALLBACK_TOKEN}) before running live scan.")
         sys.exit(1)
@@ -7793,6 +8593,10 @@ def run_live_scan(args):
     idx_filter_raw = str(getattr(args, "index_symbol", "") or "").strip().upper()
     use_uoa_filter = bool(getattr(args, "uoa_filter", True))
     uoa_lookback = max(5, int(getattr(args, "uoa_lookback", DEFAULT_UOA_LOOKBACK_DAYS) or DEFAULT_UOA_LOOKBACK_DAYS))
+    use_cache = not bool(getattr(args, "no_cache", False))
+    cache_dir = str(getattr(args, "cache_dir", DEFAULT_CACHE_DIR) or DEFAULT_CACHE_DIR)
+    use_prefilter = bool(getattr(args, "prefilter", True))
+    dedup_emails = bool(getattr(args, "dedup_emails", False))
     # Zarattini, Barbon & Aziz (2024, SSRN 4729284) + Pan & Poteshman (2006):
     # Use >= 1.5x RVOL Stage-1 discovery floor for STOCK_FNO + UOA unless user explicitly passed --min-rvol.
     raw_min_rvol = getattr(args, "min_rvol", None)
@@ -7816,6 +8620,7 @@ def run_live_scan(args):
             now_ist = datetime.now(IST)
 
     target_d = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else now_ist.date()
+    target_date_str = target_d.strftime("%Y-%m-%d")
     cutoff_dt = None
     if args.time:
         hh, mm = map(int, args.time.split(":"))
@@ -7824,8 +8629,33 @@ def run_live_scan(args):
     else:
         snap_label = f"{target_d:%Y-%m-%d} {now_ist:%H:%M} IST" if target_d == now_ist.date() else f"{target_d:%Y-%m-%d} 15:30 IST"
 
-    univ = load_nse_universe(ref_date=target_d)
-    targets = univ["indices"] if args.mode == "INDEX_OPTIONS" else univ["stocks"]
+    inc_intra = (target_d >= now_ist.date())
+    is_live_today = inc_intra and (target_d == now_ist.date()) and (not args.date)
+    is_live_now = is_live_today and (not args.time)
+
+    # Automatic daily cache pruning & Daily Pre-Market Baseline load/build (today live scans only)
+    baseline = None
+    uoa_hist_cache = preloaded_uoa_cache
+    if use_cache and is_live_today:
+        prune_stale_cache_files(cache_dir, target_date_str)
+        if isinstance(preloaded_baseline, dict) and preloaded_baseline.get("date") == target_date_str:
+            baseline = preloaded_baseline
+        else:
+            baseline = load_daily_baseline(cache_dir, target_date_str)
+            if baseline is None:
+                baseline = build_daily_baseline(
+                    target_d, workers=args.workers, max_stocks=args.max_stocks,
+                    cache_dir=cache_dir, save_to_disk=(args.max_stocks == 0),
+                )
+        if uoa_hist_cache is None:
+            uoa_hist_cache = load_uoa_hist_cache(cache_dir, target_date_str)
+
+    if baseline and isinstance(baseline.get("universe"), dict):
+        univ = baseline["universe"]
+    else:
+        univ = load_nse_universe(ref_date=target_d)
+
+    targets = list(univ["indices"] if args.mode == "INDEX_OPTIONS" else univ["stocks"])
     if args.mode == "INDEX_OPTIONS" and idx_filter_raw:
         want_syms = {s.strip() for s in re.split(r"[,;]+", idx_filter_raw) if s.strip()}
         filtered = [t for t in targets if str(t.get("symbol") or "").upper() in want_syms]
@@ -7835,24 +8665,76 @@ def run_live_scan(args):
         targets = targets[:args.max_stocks]
 
     from_1m = target_d - timedelta(days=24)
-    inc_intra = (target_d >= now_ist.date())
     exch_lbl = "NSE/BSE" if args.mode == "INDEX_OPTIONS" else "NSE"
-    print(f"[System 7 v3 | {args.strategy.upper()} | {args.mode} @ {_fmt_min(start_min)} IST] Fetching Upstox 1m + Daily data for {len(targets)} {exch_lbl} symbols + NIFTY 50...", flush=True)
+    baseline_symbols = (baseline.get("symbols") if isinstance(baseline, dict) else None) or {}
+    fast_mode_active = bool(baseline_symbols and is_live_today)
+
+    # Lossless 1-Call Batch Quote Stage-1 Prefilter (live STOCK_FNO / CASH_EQUITY only)
+    active_targets = targets
+    prefilter_skipped_rows = []
+    t0 = time.time()
+    if fast_mode_active and is_live_now and use_prefilter and args.mode != "INDEX_OPTIONS" and len(targets) > 15:
+        now_m = now_ist.hour * 60 + now_ist.minute
+        if SESSION_OPEN_MIN <= now_m <= SESSION_CLOSE_MIN + 5:
+            q_keys = [str(t.get("instrument_key") or "") for t in targets if t.get("instrument_key")]
+            t_pf = time.time()
+            live_qmap = fetch_live_quotes_batch(q_keys, chunk_size=120, timeout=14)
+            if live_qmap:
+                kept = []
+                for t in targets:
+                    ik = str(t.get("instrument_key") or "")
+                    keep_flag, reg_row = _evaluate_prefilter_from_quote(
+                        t, live_qmap.get(ik), baseline_symbols.get(ik),
+                        orb_min=args.orb_min, now_min=now_m, min_rvol=eff_min_rvol,
+                    )
+                    if keep_flag:
+                        kept.append(t)
+                    elif reg_row is not None:
+                        prefilter_skipped_rows.append(reg_row)
+                if kept:
+                    active_targets = kept
+                    print(
+                        f"[System 7 v3 | FAST PREFILTER] {len(targets)} {exch_lbl} live quotes in {time.time() - t_pf:.2f}s -> "
+                        f"fetching intraday 1m for {len(active_targets)} active movers ({len(prefilter_skipped_rows)} quiet kept for 218-stock regime).",
+                        flush=True,
+                    )
+
+    if fast_mode_active:
+        print(
+            f"[System 7 v3 | {args.strategy.upper()} | {args.mode} @ {_fmt_min(start_min)} IST | FAST CACHE] "
+            f"Fetching today's intraday 1m for {len(active_targets)}/{len(targets)} {exch_lbl} symbols + NIFTY 50...",
+            flush=True,
+        )
+    else:
+        print(
+            f"[System 7 v3 | {args.strategy.upper()} | {args.mode} @ {_fmt_min(start_min)} IST] "
+            f"Fetching Upstox 1m + Daily data for {len(active_targets)} {exch_lbl} symbols + NIFTY 50...",
+            flush=True,
+        )
 
     nifty_ctx = {}
     try:
-        nb1m = fetch_upstox_candles(FNO_INDEX_NAMES["NIFTY"], "1minute", from_1m, target_d, include_intraday=inc_intra, cutoff_dt=cutoff_dt)
-        ndaily = fetch_upstox_candles(FNO_INDEX_NAMES["NIFTY"], "day", from_1m - timedelta(days=45), target_d, include_intraday=False)
-        nifty_ctx = build_nifty_benchmark_ctx(nb1m, compute_daily_atr_by_session(ndaily) if ndaily else None)
+        if fast_mode_active and isinstance(baseline.get("nifty"), dict) and baseline["nifty"].get("hist_1m"):
+            nb_prior = _unpack_bars_1m(baseline["nifty"]["hist_1m"])
+            nb_intra = fetch_upstox_intraday_candles(FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=target_d, cutoff_dt=cutoff_dt)
+            nb1m = _merge_prior_and_intraday(nb_prior, nb_intra)
+            nifty_ctx = build_nifty_benchmark_ctx(nb1m, baseline["nifty"].get("daily_ctx"))
+        else:
+            nb1m = fetch_upstox_candles(FNO_INDEX_NAMES["NIFTY"], "1minute", from_1m, target_d, include_intraday=inc_intra, cutoff_dt=cutoff_dt)
+            ndaily = fetch_upstox_candles(FNO_INDEX_NAMES["NIFTY"], "day", from_1m - timedelta(days=45), target_d, include_intraday=False)
+            nifty_ctx = build_nifty_benchmark_ctx(nb1m, compute_daily_atr_by_session(ndaily) if ndaily else None)
     except Exception:
         nifty_ctx = {}
 
-    results = []
+    results = list(prefilter_skipped_rows)
     bundle_by_sym = {}
     used_sess_ref = target_d.strftime("%Y-%m-%d")
-    t0 = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(targets)))) as ex:
-        futs = [ex.submit(_fetch_symbol_bundle, t, from_1m, target_d, inc_intra, cutoff_dt) for t in targets]
+    fetch_workers = min(max(int(args.workers or DEFAULT_WORKERS), 16 if fast_mode_active else DEFAULT_WORKERS), max(1, len(active_targets)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=fetch_workers) as ex:
+        if fast_mode_active:
+            futs = [ex.submit(_fetch_symbol_bundle_from_baseline, t, baseline_symbols, target_d, cutoff_dt) for t in active_targets]
+        else:
+            futs = [ex.submit(_fetch_symbol_bundle, t, from_1m, target_d, inc_intra, cutoff_dt) for t in active_targets]
         for f in concurrent.futures.as_completed(futs):
             try:
                 res = f.result()
@@ -7893,10 +8775,14 @@ def run_live_scan(args):
     regime_source = results
     if args.mode == "INDEX_OPTIONS" and univ.get("stocks"):
         try:
-            bw_rows = _fetch_index_breadth_rows(
-                univ["stocks"], from_1m, target_d, used_sess_ref, inc_intra, cutoff_dt,
-                max_workers=min(args.workers, 12),
-            )
+            bw_rows = []
+            if is_live_now:
+                bw_rows = _fetch_index_breadth_from_quotes(univ["stocks"], baseline_symbols=baseline_symbols)
+            if len(bw_rows) < 4:
+                bw_rows = _fetch_index_breadth_rows(
+                    univ["stocks"], from_1m, target_d, used_sess_ref, inc_intra, cutoff_dt,
+                    max_workers=min(args.workers, 12),
+                )
             if len(bw_rows) >= 4:
                 regime_source = bw_rows
         except Exception:
@@ -7966,22 +8852,38 @@ def run_live_scan(args):
     is_live_now = inc_intra and (target_d == now_ist.date()) and (not args.time)
     idx_deriv_by_sym = {}
 
-    # Enrich shortlist with LIVE Upstox Option Chain OI + Futures OI + Live Option Spread when live!
+    # Enrich shortlist with LIVE Upstox Option Chain OI + Batch Futures OI + Batch Option Spreads when live!
     # (In replay/offline snapshots, regime_ctx is already applied in-memory above — zero wasted CPU!)
     if selected:
         if is_live_now:
+            # Batch-fetch ALL futures + option spread quotes across shortlist in ONE HTTP call (~0.3s)!
+            batch_q_keys = []
+            for row in selected:
+                tup_q = bundle_by_sym.get(row["symbol"])
+                if tup_q and tup_q[2].get("fut_key"):
+                    batch_q_keys.append(str(tup_q[2]["fut_key"]))
+                if row.get("strike_info") and row["strike_info"].get("opt_key"):
+                    batch_q_keys.append(str(row["strike_info"]["opt_key"]))
+            prefetched_quotes = fetch_live_quotes_batch(batch_q_keys, chunk_size=120, timeout=12) if batch_q_keys else {}
+
             def _enrich_one(row):
                 sym = row["symbol"]
                 tup = bundle_by_sym.get(sym)
                 if not tup:
                     return row
                 b1m, dctx, tmeta, use_sess = tup
-                deriv = fetch_live_derivatives_context(tmeta, float(row.get("ltp") or 0.0))
+                fk = str(tmeta.get("fut_key") or "")
+                deriv = fetch_live_derivatives_context(
+                    tmeta, float(row.get("ltp") or 0.0),
+                    prefetched_fut_quote=prefetched_quotes.get(fk) if fk else None,
+                )
                 if deriv and args.mode == "INDEX_OPTIONS":
                     idx_deriv_by_sym[sym] = deriv
                 oq = None
-                if row.get("strike_info") and row["strike_info"].get("opt_key"):
-                    oq = fetch_live_option_quote(row["strike_info"]["opt_key"])
+                okey = str((row.get("strike_info") or {}).get("opt_key") or "")
+                if okey:
+                    raw_oq = prefetched_quotes.get(okey)
+                    oq = parse_option_quote_dict(raw_oq) if isinstance(raw_oq, dict) else fetch_live_option_quote(okey)
                 updated = evaluate_symbol_session(
                     sym, b1m, use_sess, mode=args.mode, orb_min=args.orb_min,
                     exit_style=args.exit_style, daily_ctx=dctx, target_meta=tmeta,
@@ -8006,7 +8908,7 @@ def run_live_scan(args):
                     out_row["opt_quote"] = oq
                 return out_row
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(selected))) as ex_d:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(selected))) as ex_d:
                 selected = list(ex_d.map(_enrich_one, selected))
 
         # ------------------------------------------------------------------
@@ -8051,15 +8953,23 @@ def run_live_scan(args):
             t_uoa = time.time()
             opt_bars_cache = {}
             if fetch_jobs:
+                uoa_lock = threading.Lock()
+                uoa_prior_before = len(uoa_hist_cache) if isinstance(uoa_hist_cache, dict) else 0
+
                 def _fetch_opt_key(ok):
-                    return ok, fetch_upstox_candles(
-                        ok, "1minute", from_uoa, target_d,
+                    return ok, fetch_option_bars_cached(
+                        ok, from_uoa, target_d,
                         include_intraday=inc_intra, cutoff_dt=cutoff_dt,
+                        uoa_hist_cache=(uoa_hist_cache if (use_cache and is_live_today) else None),
+                        cache_lock=uoa_lock,
                     )
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(fetch_jobs))) as ex_u:
                     for ok, obars in ex_u.map(_fetch_opt_key, list(fetch_jobs.keys())):
                         opt_bars_cache[ok] = obars or []
+
+                if use_cache and is_live_today and isinstance(uoa_hist_cache, dict) and len(uoa_hist_cache) > uoa_prior_before:
+                    save_uoa_hist_cache(cache_dir, target_date_str, uoa_hist_cache)
 
             for row in selected:
                 sym = row["symbol"]
@@ -8292,8 +9202,23 @@ def run_live_scan(args):
             strike_bundles = {}
             uoa_lookback_idx = max(5, int(getattr(args, "uoa_lookback", DEFAULT_UOA_LOOKBACK_DAYS) or DEFAULT_UOA_LOOKBACK_DAYS))
             opt_from_1m = target_d - timedelta(days=max(24, int(uoa_lookback_idx * 2.0)))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(strike_targets)))) as ex_s:
-                futs_s = [ex_s.submit(_fetch_symbol_bundle, st, opt_from_1m, target_d, inc_intra, cutoff_dt) for st in strike_targets]
+            idx_uoa_lock = threading.Lock()
+            idx_uoa_before = len(uoa_hist_cache) if isinstance(uoa_hist_cache, dict) else 0
+
+            def _fetch_index_strike_one(st):
+                okey = str(st.get("instrument_key") or "")
+                sb1m = fetch_option_bars_cached(
+                    okey, opt_from_1m, target_d,
+                    include_intraday=inc_intra, cutoff_dt=cutoff_dt,
+                    uoa_hist_cache=(uoa_hist_cache if (use_cache and is_live_today) else None),
+                    cache_lock=idx_uoa_lock,
+                )
+                if len(sb1m) < 5:
+                    return None
+                return st["symbol"], sb1m, None, dict(st)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(args.workers, 16), max(1, len(strike_targets)))) as ex_s:
+                futs_s = [ex_s.submit(_fetch_index_strike_one, st) for st in strike_targets]
                 for fs in concurrent.futures.as_completed(futs_s):
                     try:
                         sres = fs.result()
@@ -8326,10 +9251,23 @@ def run_live_scan(args):
                     except Exception:
                         continue
 
-            # Enrich top strike candidates with LIVE Upstox option bid-ask spread & OI when running live
+            if use_cache and is_live_today and isinstance(uoa_hist_cache, dict) and len(uoa_hist_cache) > idx_uoa_before:
+                save_uoa_hist_cache(cache_dir, target_date_str, uoa_hist_cache)
+
+            # Enrich top strike candidates with LIVE Upstox option bid-ask spread & OI in ONE batch HTTP call!
             if strike_rows and is_live_now:
                 pre_s_dual = build_dual_top5_lists(strike_rows, top_k=top_list_n * 2, min_pillar_score=min_p_score)
                 enrich_uids = {_row_uid(x) for x in pre_s_dual["combined_unique"]}
+                strike_q_keys = []
+                for srow in strike_rows:
+                    suid = _row_uid(srow)
+                    if suid in enrich_uids:
+                        stup = strike_bundles.get(suid)
+                        smeta = stup[1] if stup else {}
+                        okey = str((srow.get("strike_info") or {}).get("opt_key") or smeta.get("instrument_key") or "")
+                        if okey:
+                            strike_q_keys.append(okey)
+                batch_strike_oqs = fetch_live_option_quotes_batch(strike_q_keys) if strike_q_keys else {}
 
                 def _enrich_strike(srow):
                     suid = _row_uid(srow)
@@ -8340,7 +9278,9 @@ def run_live_scan(args):
                         return srow
                     sb1m, smeta, s_use_sess = stup
                     okey = str((srow.get("strike_info") or {}).get("opt_key") or smeta.get("instrument_key") or "")
-                    oq = fetch_live_option_quote(okey) if okey else None
+                    oq = batch_strike_oqs.get(okey) if okey else None
+                    if oq is None and okey:
+                        oq = fetch_live_option_quote(okey)
                     if not oq:
                         return srow
                     usym = str(smeta.get("underlying_symbol") or "")
@@ -8448,11 +9388,40 @@ def run_live_scan(args):
             fh.write(html_doc)
         print(f"[System 7 v3] HTML report saved -> {out_path}")
     if args.send_email:
-        send_rvol_email(
-            selected, len(results), args.mode, snap_label, args.orb_min, ex_style, html_doc,
-            always_send=args.email_always_send, strategy=args.strategy, regime_ctx=regime_ctx,
-            top_list_n=top_list_n, strike_rows=strike_rows, expiry_meta=expiry_meta,
-        )
+        cur_sigs = compute_alert_signatures(selected, args.mode, top_list_n=top_list_n, strike_rows=strike_rows)
+        should_send = True
+        if dedup_emails and (not args.email_always_send):
+            seen_sigs = alerted_set if alerted_set is not None else (
+                load_alerted_signals(cache_dir, target_date_str) if use_cache else set()
+            )
+            new_sigs = cur_sigs - seen_sigs
+            if not new_sigs:
+                should_send = False
+                print(
+                    f"[System 7 Email | Dedup] Skipped duplicate email for {args.mode}: "
+                    f"no new signals or WATCH->TRIGGERED upgrades ({len(cur_sigs)} already alerted).",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[System 7 Email | Dedup] {len(new_sigs)} NEW alert event(s) for {args.mode}: "
+                    f"{', '.join(sorted(new_sigs)[:5])} -> emailing immediately!",
+                    flush=True,
+                )
+        if should_send:
+            sent_ok = send_rvol_email(
+                selected, len(results), args.mode, snap_label, args.orb_min, ex_style, html_doc,
+                always_send=args.email_always_send, strategy=args.strategy, regime_ctx=regime_ctx,
+                top_list_n=top_list_n, strike_rows=strike_rows, expiry_meta=expiry_meta,
+            )
+            if sent_ok and cur_sigs:
+                if alerted_set is not None:
+                    alerted_set.update(cur_sigs)
+                    if use_cache:
+                        save_alerted_signals(cache_dir, target_date_str, alerted_set)
+                elif dedup_emails and use_cache:
+                    merged_sigs = load_alerted_signals(cache_dir, target_date_str) | cur_sigs
+                    save_alerted_signals(cache_dir, target_date_str, merged_sigs)
     return strike_rows if (args.mode == "INDEX_OPTIONS" and strike_rows) else selected
 
 
@@ -8592,27 +9561,184 @@ def run_backtest(args):
     return bt, all_trades, compare_res
 
 
+def _seconds_until_next_aligned_poll(now_ist: datetime, interval_sec: int, buffer_sec: int = 12) -> int:
+    """Align 5-minute watch polls cleanly to candle close + buffer (e.g., 09:35:12, 09:40:12, 09:45:12 IST)."""
+    if interval_sec == 300:
+        cur_sec_in_5m = (now_ist.minute % 5) * 60 + now_ist.second
+        wait_s = (300 - cur_sec_in_5m) + buffer_sec
+        if wait_s <= 15:
+            wait_s += 300
+        return min(wait_s, 315)
+    return max(30, int(interval_sec))
+
+
 def run_watch(args):
-    iv = max(30, int(args.poll_interval or 180))
-    eff_start_str = resolve_mode_time(getattr(args, "start_time", "auto"), args.mode, kind="start")
-    default_start_m = AUDIT_START_MIN_INDEX if args.mode == "INDEX_OPTIONS" else AUDIT_START_MIN_STOCK
-    start_min = _parse_hhmm_min(eff_start_str, default_start_m)
-    print(f"[System 7 v3 WATCH] Starts at {_fmt_min(start_min)} IST | Polling every {iv}s [{args.strategy.upper()} | {args.mode} | {args.orb_min}m]...", flush=True)
+    """
+    Single Morning Watch Session (GitHub Actions / Local Zero-Lag Mode):
+      1) Auto-prunes ALL earlier-day cache files immediately.
+      2) Pre-market warmup: loads or builds today's static baseline ONCE before market opens.
+      3) Runs STOCK_FNO from 09:35 IST and INDEX_OPTIONS (incl. SENSEX) from 10:00 IST in one loop
+         (when --mode BOTH) aligned cleanly to 5-minute candle closes, fetching ONLY today's intraday bars!
+      4) Auto-detects NSE market holidays (0 NIFTY intraday bars after 09:22 IST) and exits cleanly.
+      5) Smart Email Dedup: emails IMMEDIATELY on every NEW signal or WATCH->TRIGGERED breakout
+         without spamming duplicate emails on quiet cycles.
+    """
+    if not get_upstox_token():
+        print(f"[System 7] [ERROR] Set {ENV_UPSTOX_TOKEN} (or {ENV_FALLBACK_TOKEN}) before running watch mode.")
+        sys.exit(1)
+
+    iv = max(30, int(args.poll_interval or 300))
+    watch_modes = ["STOCK_FNO", "INDEX_OPTIONS"] if str(args.mode).upper() == "BOTH" else [str(args.mode).upper()]
+    mode_start_mins = {}
+    for wm in watch_modes:
+        s_str = resolve_mode_time(getattr(args, "start_time", "auto"), wm, kind="start")
+        def_m = AUDIT_START_MIN_INDEX if wm == "INDEX_OPTIONS" else AUDIT_START_MIN_STOCK
+        mode_start_mins[wm] = _parse_hhmm_min(s_str, def_m)
+    earliest_start = min(mode_start_mins.values())
+    watch_until_str = str(getattr(args, "watch_until", "") or "").strip()
+    watch_until_min = _parse_hhmm_min(watch_until_str, SESSION_CLOSE_MIN + 5) if watch_until_str else (SESSION_CLOSE_MIN + 5)
+    cache_dir = str(getattr(args, "cache_dir", DEFAULT_CACHE_DIR) or DEFAULT_CACHE_DIR)
+    use_cache = not bool(getattr(args, "no_cache", False))
+    # Enable smart dedup by default in watch mode unless explicitly disabled
+    if getattr(args, "dedup_emails", None) is None:
+        args.dedup_emails = True
+
+    now_ist = datetime.now(IST)
+    today_d = now_ist.date()
+    today_str = today_d.strftime("%Y-%m-%d")
+    if now_ist.weekday() >= 5:
+        print(f"[System 7 v3 WATCH] Weekend ({today_str}). Exiting cleanly.", flush=True)
+        return
+    if (now_ist.hour * 60 + now_ist.minute) > watch_until_min:
+        print(
+            f"[System 7 v3 WATCH] Current IST ({now_ist:%H:%M}) is past --watch-until {_fmt_min(watch_until_min)} IST. Exiting cleanly.",
+            flush=True,
+        )
+        return
+
+    sched_txt = ", ".join(f"{wm}@{_fmt_min(mode_start_mins[wm])}" for wm in watch_modes)
+    print(
+        f"[System 7 v3 WATCH] Session {today_str} | Modes: {sched_txt} | "
+        f"Until: {_fmt_min(watch_until_min)} IST | Poll: {iv}s | Dedup: {bool(args.dedup_emails)}",
+        flush=True,
+    )
+
+    # Step 1: Auto-prune earlier-day cache files & warm up today's baseline BEFORE 09:35 IST!
+    baseline = None
+    uoa_hist_cache = {}
+    alerted_set = set()
+    if use_cache:
+        prune_stale_cache_files(cache_dir, today_str)
+        baseline = load_daily_baseline(cache_dir, today_str)
+        if baseline is None:
+            baseline = build_daily_baseline(
+                today_d, workers=args.workers, max_stocks=args.max_stocks,
+                cache_dir=cache_dir, save_to_disk=(args.max_stocks == 0),
+            )
+        uoa_hist_cache = load_uoa_hist_cache(cache_dir, today_str)
+        alerted_set = load_alerted_signals(cache_dir, today_str)
+
+    holiday_zero_checks = 0
+    cycle_num = 0
     try:
         while True:
             now_ist = datetime.now(IST)
             m = now_ist.hour * 60 + now_ist.minute
-            if now_ist.weekday() >= 5 or m < start_min:
-                time.sleep(min(iv, 30))
-                continue
-            if m > SESSION_CLOSE_MIN + 5:
-                print("[System 7 v3 WATCH] Market closed. Exiting cleanly.")
+            if m > watch_until_min or m > SESSION_CLOSE_MIN + 5:
+                print(
+                    f"[System 7 v3 WATCH] Reached end of watch window ({_fmt_min(min(watch_until_min, SESSION_CLOSE_MIN + 5))} IST). "
+                    f"Completed {cycle_num} cycle(s). Exiting cleanly.",
+                    flush=True,
+                )
                 break
-            try:
-                run_live_scan(args)
-            except Exception as e:
-                print(f"[System 7 v3 WATCH] [warn] Poll error: {e}", flush=True)
-            time.sleep(iv)
+
+            # Wait cleanly before earliest mode start (also auto-check for NSE holidays after 09:22 IST!)
+            if m < earliest_start:
+                if m >= SESSION_OPEN_MIN + 7:
+                    nifty_today = fetch_upstox_intraday_candles(FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=today_d)
+                    if not nifty_today:
+                        holiday_zero_checks += 1
+                        if holiday_zero_checks >= 2:
+                            print(
+                                f"[System 7 v3 WATCH] NSE market holiday detected on {today_str} "
+                                f"(0 NIFTY intraday candles after 09:22 IST). Exiting cleanly.",
+                                flush=True,
+                            )
+                            break
+                        time.sleep(30)
+                        continue
+                    holiday_zero_checks = 0
+                wait_sec = max(5, (earliest_start - m) * 60 - now_ist.second + 12)
+                sleep_step = min(wait_sec, 60)
+                print(
+                    f"[System 7 v3 WATCH] Baseline warm in RAM. Waiting for {_fmt_min(earliest_start)} IST ({wait_sec}s remaining)...",
+                    flush=True,
+                )
+                time.sleep(sleep_step)
+                continue
+
+            # Once active (>= earliest_start), verify market is open (holiday guard on first cycle)
+            if cycle_num == 0:
+                nifty_today = fetch_upstox_intraday_candles(FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=today_d)
+                if not nifty_today:
+                    holiday_zero_checks += 1
+                    if holiday_zero_checks >= 2:
+                        print(
+                            f"[System 7 v3 WATCH] NSE market holiday detected on {today_str} "
+                            f"(0 NIFTY intraday candles). Exiting cleanly.",
+                            flush=True,
+                        )
+                        break
+                    print("[System 7 v3 WATCH] No NIFTY intraday candles yet; re-checking in 30s...", flush=True)
+                    time.sleep(30)
+                    continue
+
+            cycle_num += 1
+            t_cyc = time.time()
+            print(f"\n[System 7 v3 WATCH] === Cycle #{cycle_num} @ {now_ist:%H:%M:%S} IST ===", flush=True)
+            for wm in watch_modes:
+                if m < mode_start_mins[wm]:
+                    print(
+                        f"[System 7 v3 WATCH] {wm} starts at {_fmt_min(mode_start_mins[wm])} IST (skipping until then).",
+                        flush=True,
+                    )
+                    continue
+                try:
+                    sub_args = argparse.Namespace(**vars(args))
+                    sub_args.mode = wm
+                    sub_args.allow_before_10 = True
+                    run_live_scan(
+                        sub_args,
+                        preloaded_baseline=baseline,
+                        preloaded_uoa_cache=uoa_hist_cache,
+                        alerted_set=alerted_set,
+                    )
+                except Exception as e:
+                    print(f"[System 7 v3 WATCH] [warn] {wm} poll error: {e}", flush=True)
+
+            cyc_elapsed = time.time() - t_cyc
+            now_after = datetime.now(IST)
+            m_after = now_after.hour * 60 + now_after.minute
+            if m_after >= watch_until_min or m_after > SESSION_CLOSE_MIN + 5:
+                print(
+                    f"[System 7 v3 WATCH] Cycle #{cycle_num} finished in {cyc_elapsed:.1f}s. Watch window complete -> exiting cleanly.",
+                    flush=True,
+                )
+                break
+            sleep_s = _seconds_until_next_aligned_poll(now_after, iv, buffer_sec=12)
+            # Never oversleep past watch_until_min + 1m
+            rem_to_end = max(1, (watch_until_min - m_after) * 60 - now_after.second + 15)
+            if sleep_s > rem_to_end:
+                print(
+                    f"[System 7 v3 WATCH] Cycle #{cycle_num} finished in {cyc_elapsed:.1f}s. Next poll would exceed {_fmt_min(watch_until_min)} IST -> exiting cleanly.",
+                    flush=True,
+                )
+                break
+            print(
+                f"[System 7 v3 WATCH] Cycle #{cycle_num} finished in {cyc_elapsed:.1f}s. Sleeping {sleep_s}s until next candle...",
+                flush=True,
+            )
+            time.sleep(sleep_s)
     except KeyboardInterrupt:
         print("\n[System 7 v3 WATCH] Stopped by user.")
 
@@ -8623,7 +9749,8 @@ def main():
     )
     p.add_argument("--strategy", default=DEFAULT_STRATEGY, choices=VALID_STRATEGIES,
                    help="Global strategy engine: 'hybrid' (default, all 10 pillars), 'quant' (Model A), 'profile' (Model B), or 'classic' (Zarattini 5m)")
-    p.add_argument("--mode", default="STOCK_FNO", choices=VALID_MODES, help="Trading mode (default: STOCK_FNO)")
+    p.add_argument("--mode", default="STOCK_FNO", choices=VALID_CLI_MODES,
+                   help="Trading mode: STOCK_FNO (default), INDEX_OPTIONS, CASH_EQUITY, or BOTH (runs STOCK_FNO + INDEX_OPTIONS sharing 1 baseline)")
     p.add_argument("--orb-min", type=int, default=DEFAULT_ORB_MIN, choices=[5, 15], help="Opening Range minutes: 15 (default) or 5")
     p.add_argument("--exit-style", default="", choices=["", "options", "eod"], help="Exit style: 'options' or 'eod'")
     p.add_argument("--min-pillar-score", type=int, default=DEFAULT_MIN_PILLAR_SCORE, choices=[3, 4, 5],
@@ -8671,6 +9798,16 @@ def main():
     p.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Exact %% account risk per trade (default: 1.0)")
     p.add_argument("--max-stocks", type=int, default=0, help="Limit scanned stocks (0 = ALL active NSE F&O)")
     p.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel Upstox fetch workers (default: 12)")
+    p.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
+                   help="Ephemeral same-day cache directory (auto-deletes earlier days on startup; default: .system7_cache)")
+    p.add_argument("--no-cache", action="store_true", default=False,
+                   help="Disable daily baseline & UOA historical caching (force full cold historical fetch)")
+    p.add_argument("--build-baseline-only", action="store_true", default=False,
+                   help="Build today's Pre-Market Baseline cache (pruning older days) and exit cleanly")
+    p.add_argument("--prefilter", dest="prefilter", action="store_true", default=True,
+                   help="Enable lossless 1-call batch-quote Stage-1 prefilter on live scans (default: ON)")
+    p.add_argument("--no-prefilter", dest="prefilter", action="store_false",
+                   help="Disable Stage-1 batch-quote prefilter and fetch intraday 1m for every symbol")
     p.add_argument("--date", default="", help="Point-in-time snapshot date YYYY-MM-DD (IST)")
     p.add_argument("--time", default="", help="Point-in-time snapshot cutoff HH:MM (IST)")
     p.add_argument("--backtest", action="store_true", help="Run multi-day Upstox historical backtest")
@@ -8679,8 +9816,13 @@ def main():
     p.add_argument("--from", dest="from_date", default="", help="Backtest start YYYY-MM-DD")
     p.add_argument("--to", dest="to_date", default="", help="Backtest end YYYY-MM-DD")
     p.add_argument("--days", type=int, default=10, help="Backtest lookback days (default: 10)")
-    p.add_argument("--watch", action="store_true", help="Run live polling loop")
-    p.add_argument("--poll-interval", type=int, default=180, help="Seconds between polls in --watch mode")
+    p.add_argument("--watch", action="store_true", help="Run live morning watch polling session")
+    p.add_argument("--poll-interval", type=int, default=300, help="Seconds between polls in --watch mode (default: 300 = 5m aligned)")
+    p.add_argument("--watch-until", default="", help="Stop time HH:MM IST for --watch mode (e.g., 10:35 or 11:30; default: market close)")
+    p.add_argument("--dedup-emails", dest="dedup_emails", action="store_true", default=None,
+                   help="Only email when a NEW signal or WATCH->TRIGGERED upgrade appears (default: ON in --watch, OFF in single scan)")
+    p.add_argument("--no-dedup-emails", dest="dedup_emails", action="store_false",
+                   help="Disable new-signal email deduplication")
     p.add_argument("--send-email", dest="send_email", action="store_true", default=True)
     p.add_argument("--no-send-email", "--no-email", dest="send_email", action="store_false")
     p.add_argument("--email-always-send", action="store_true", default=False)
@@ -8692,11 +9834,52 @@ def main():
     if unknown:
         print(f"[System 7 v3] [info] Ignoring extra compatibility args: {' '.join(unknown)}", flush=True)
 
+    if args.build_baseline_only:
+        if not get_upstox_token():
+            print(f"[System 7] [ERROR] Set {ENV_UPSTOX_TOKEN} (or {ENV_FALLBACK_TOKEN}) before building baseline.")
+            sys.exit(1)
+        now_ist = datetime.now(IST)
+        target_d = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else now_ist.date()
+        build_daily_baseline(
+            target_d, workers=args.workers, max_stocks=args.max_stocks,
+            cache_dir=args.cache_dir, save_to_disk=(args.max_stocks == 0),
+        )
+        return
+
     if args.backtest or args.compare_models:
-        run_backtest(args)
+        if args.mode == "BOTH":
+            for m_one in ("STOCK_FNO", "INDEX_OPTIONS"):
+                sub = argparse.Namespace(**vars(args))
+                sub.mode = m_one
+                run_backtest(sub)
+        else:
+            run_backtest(args)
     elif args.watch:
         run_watch(args)
+    elif args.mode == "BOTH":
+        if args.dedup_emails is None:
+            args.dedup_emails = False
+        now_ist = datetime.now(IST)
+        target_d = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else now_ist.date()
+        today_str = target_d.strftime("%Y-%m-%d")
+        baseline = None
+        uoa_cache = None
+        if (not args.no_cache) and (not args.date) and target_d == now_ist.date():
+            prune_stale_cache_files(args.cache_dir, today_str)
+            baseline = load_daily_baseline(args.cache_dir, today_str)
+            if baseline is None:
+                baseline = build_daily_baseline(
+                    target_d, workers=args.workers, max_stocks=args.max_stocks,
+                    cache_dir=args.cache_dir, save_to_disk=(args.max_stocks == 0),
+                )
+            uoa_cache = load_uoa_hist_cache(args.cache_dir, today_str)
+        for m_one in ("STOCK_FNO", "INDEX_OPTIONS"):
+            sub = argparse.Namespace(**vars(args))
+            sub.mode = m_one
+            run_live_scan(sub, preloaded_baseline=baseline, preloaded_uoa_cache=uoa_cache)
     else:
+        if args.dedup_emails is None:
+            args.dedup_emails = False
         run_live_scan(args)
 
 
