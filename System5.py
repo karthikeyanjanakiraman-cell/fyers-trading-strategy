@@ -8630,7 +8630,7 @@ def run_live_scan(args, preloaded_baseline=None, preloaded_uoa_cache=None, alert
         snap_label = f"{target_d:%Y-%m-%d} {now_ist:%H:%M} IST" if target_d == now_ist.date() else f"{target_d:%Y-%m-%d} 15:30 IST"
 
     inc_intra = (target_d >= now_ist.date())
-    is_live_today = inc_intra and (target_d == now_ist.date()) and (not args.date)
+    is_live_today = inc_intra and (target_d == now_ist.date())
     is_live_now = is_live_today and (not args.time)
 
     # Automatic daily cache pruning & Daily Pre-Market Baseline load/build (today live scans only)
@@ -9864,7 +9864,7 @@ def main():
         today_str = target_d.strftime("%Y-%m-%d")
         baseline = None
         uoa_cache = None
-        if (not args.no_cache) and (not args.date) and target_d == now_ist.date():
+        if (not args.no_cache) and target_d == now_ist.date():
             prune_stale_cache_files(args.cache_dir, today_str)
             baseline = load_daily_baseline(args.cache_dir, today_str)
             if baseline is None:
