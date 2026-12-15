@@ -29,9 +29,14 @@ on:
         default: '11:00'
         type: string
       poll_interval:
-        description: 'Watch Poll Interval in Seconds (300 = 5m candle-aligned)'
+        description: 'Base Watch Poll Interval in Seconds after fast window (300 = 5m candle-aligned)'
         required: false
         default: '300'
+        type: string
+      fast_poll_interval:
+        description: 'Fast Morning Poll Interval in Seconds until watch_until / 11:00 IST (60 = 1m aligned, 0 = disabled)'
+        required: false
+        default: '60'
         type: string
       backtest_date:
         description: 'Optional Snapshot Date (YYYY-MM-DD)'
@@ -179,6 +184,7 @@ jobs:
           INPUT_MODE: ${{ github.event.inputs.trading_mode || inputs.trading_mode }}
           INPUT_WATCH_UNTIL: ${{ github.event.inputs.watch_until || inputs.watch_until }}
           INPUT_POLL_INTERVAL: ${{ github.event.inputs.poll_interval || inputs.poll_interval }}
+          INPUT_FAST_POLL_INTERVAL: ${{ github.event.inputs.fast_poll_interval || inputs.fast_poll_interval }}
           PARAM_BACKTEST_DATE: ${{ github.event.inputs.backtest_date || inputs.backtest_date }}
           PARAM_BACKTEST_TIME: ${{ github.event.inputs.backtest_time || inputs.backtest_time }}
           PARAM_TRACK: ${{ github.event.inputs.track_symbol || inputs.track_symbol }}
@@ -213,6 +219,7 @@ jobs:
           PARAM_BACKTEST_TIME=$(echo "${PARAM_BACKTEST_TIME:-}" | xargs | tr '.' ':')
           WATCH_UNTIL=$(echo "${INPUT_WATCH_UNTIL:-11:00}" | xargs | tr '.' ':')
           POLL_IV=$(echo "${INPUT_POLL_INTERVAL:-300}" | xargs)
+          FAST_POLL_IV=$(echo "${INPUT_FAST_POLL_INTERVAL:-60}" | xargs)
           WATCH_UNTIL_NUM=$(echo "$WATCH_UNTIL" | tr -d ':')
 
           # AUTO mode:
@@ -262,9 +269,9 @@ jobs:
             python -u "$ENGINE_SCRIPT" --build-baseline-only --cache-dir .system7_cache --workers 16
           elif [ "$RUN_TYPE" = "MORNING_WATCH" ]; then
             echo "=============================================="
-            echo "Starting Morning Watch ($CLI_MODE | until $WATCH_UNTIL IST | poll ${POLL_IV}s)"
+            echo "Starting Morning Watch ($CLI_MODE | until $WATCH_UNTIL IST | fast ${FAST_POLL_IV}s till $WATCH_UNTIL -> ${POLL_IV}s)"
             echo "=============================================="
-            python -u "$ENGINE_SCRIPT" --mode "$CLI_MODE" --watch --poll-interval "$POLL_IV" --watch-until "$WATCH_UNTIL" --dedup-emails "${EXTRA_ARGS[@]}"
+            python -u "$ENGINE_SCRIPT" --mode "$CLI_MODE" --watch --poll-interval "$POLL_IV" --fast-poll-interval "$FAST_POLL_IV" --fast-poll-until "$WATCH_UNTIL" --watch-until "$WATCH_UNTIL" --dedup-emails "${EXTRA_ARGS[@]}"
           else
             echo "=============================================="
             echo "Starting Fast Single Scan ($CLI_MODE | Cache Reuse | Signal-Only Email)"
