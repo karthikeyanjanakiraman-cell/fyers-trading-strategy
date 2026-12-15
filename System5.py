@@ -9572,15 +9572,35 @@ def run_backtest(args):
     return bt, all_trades, compare_res
 
 
-def _seconds_until_next_aligned_poll(now_ist: datetime, interval_sec: int, buffer_sec: int = 12) -> int:
-    """Align 5-minute watch polls cleanly to candle close + buffer (e.g., 09:35:12, 09:40:12, 09:45:12 IST)."""
-    if interval_sec == 300:
-        cur_sec_in_5m = (now_ist.minute % 5) * 60 + now_ist.second
-        wait_s = (300 - cur_sec_in_5m) + buffer_sec
-        if wait_s <= 15:
-            wait_s += 300
-        return min(wait_s, 315)
-    return max(30, int(interval_sec))
+def _effective_watch_poll_interval(
+    now_ist: datetime,
+    base_interval_sec: int,
+    fast_interval_sec: int = 60,
+    fast_until_min: int = 11 * 60,
+) -> int:
+    """Use faster polling (default 60s) before fast_until_min (11:00 IST), then step back to base_interval_sec."""
+    base_iv = max(30, int(base_interval_sec or 300))
+    fast_iv = int(fast_interval_sec or 0)
+    if fast_iv <= 0:
+        return base_iv
+    fast_iv = max(30, min(base_iv, fast_iv))
+    cur_min = now_ist.hour * 60 + now_ist.minute
+    return fast_iv if cur_min < int(fast_until_min) else base_iv
+
+
+def _seconds_until_next_aligned_poll(now_ist: datetime, interval_sec: int, buffer_sec: int = 8) -> int:
+    """Align watch polls cleanly to candle close + buffer (e.g., 60s -> :08 every 1m; 120s -> every 2m; 300s -> every 5m)."""
+    iv = max(30, int(interval_sec or 300))
+    buf = max(3, int(buffer_sec or 8))
+    if iv in (60, 120, 180, 300):
+        step_min = iv // 60
+        cur_sec_in_slot = (now_ist.minute % step_min) * 60 + now_ist.second
+        wait_s = (iv - cur_sec_in_slot) + buf
+        min_wait = 10 if iv <= 60 else 15
+        if wait_s < min_wait:
+            wait_s += iv
+        return min(wait_s, iv + buf + min_wait)
+    return iv
 
 
 def run_watch(args):
@@ -9599,6 +9619,10 @@ def run_watch(args):
         sys.exit(1)
 
     iv = max(30, int(args.poll_interval or 300))
+    fast_iv_raw = getattr(args, "fast_poll_interval", 60)
+    fast_iv = 0 if (fast_iv_raw is not None and int(fast_iv_raw) <= 0) else max(30, min(iv, int(fast_iv_raw or 60)))
+    fast_until_str = str(getattr(args, "fast_poll_until", "11:00") or "11:00").strip()
+    fast_until_min = _parse_hhmm_min(fast_until_str, 11 * 60)
     watch_modes = ["STOCK_FNO", "INDEX_OPTIONS"] if str(args.mode).upper() == "BOTH" else [str(args.mode).upper()]
     mode_start_mins = {}
     for wm in watch_modes:
@@ -9628,9 +9652,14 @@ def run_watch(args):
         return
 
     sched_txt = ", ".join(f"{wm}@{_fmt_min(mode_start_mins[wm])}" for wm in watch_modes)
+    poll_txt = (
+        f"{fast_iv}s until {_fmt_min(fast_until_min)} -> {iv}s"
+        if (fast_iv > 0 and fast_iv < iv)
+        else f"{iv}s"
+    )
     print(
         f"[System 7 v3 WATCH] Session {today_str} | Modes: {sched_txt} | "
-        f"Until: {_fmt_min(watch_until_min)} IST | Poll: {iv}s | Dedup: {bool(args.dedup_emails)}",
+        f"Until: {_fmt_min(watch_until_min)} IST | Poll: {poll_txt} | Dedup: {bool(args.dedup_emails)}",
         flush=True,
     )
 
@@ -9679,7 +9708,7 @@ def run_watch(args):
                         time.sleep(30)
                         continue
                     holiday_zero_checks = 0
-                wait_sec = max(5, (earliest_start - m) * 60 - now_ist.second + 12)
+                wait_sec = max(5, (earliest_start - m) * 60 - now_ist.second + 8)
                 sleep_step = min(wait_sec, 60)
                 print(
                     f"[System 7 v3 WATCH] Baseline warm in RAM. Waiting for {_fmt_min(earliest_start)} IST ({wait_sec}s remaining)...",
@@ -9736,7 +9765,8 @@ def run_watch(args):
                     flush=True,
                 )
                 break
-            sleep_s = _seconds_until_next_aligned_poll(now_after, iv, buffer_sec=12)
+            cur_iv = _effective_watch_poll_interval(now_after, iv, fast_iv, fast_until_min)
+            sleep_s = _seconds_until_next_aligned_poll(now_after, cur_iv, buffer_sec=8)
             # Never oversleep past watch_until_min + 1m
             rem_to_end = max(1, (watch_until_min - m_after) * 60 - now_after.second + 15)
             if sleep_s > rem_to_end:
@@ -9746,7 +9776,7 @@ def run_watch(args):
                 )
                 break
             print(
-                f"[System 7 v3 WATCH] Cycle #{cycle_num} finished in {cyc_elapsed:.1f}s. Sleeping {sleep_s}s until next candle...",
+                f"[System 7 v3 WATCH] Cycle #{cycle_num} finished in {cyc_elapsed:.1f}s. Sleeping {sleep_s}s (cadence {cur_iv}s) until next candle...",
                 flush=True,
             )
             time.sleep(sleep_s)
@@ -9828,7 +9858,9 @@ def main():
     p.add_argument("--to", dest="to_date", default="", help="Backtest end YYYY-MM-DD")
     p.add_argument("--days", type=int, default=10, help="Backtest lookback days (default: 10)")
     p.add_argument("--watch", action="store_true", help="Run live morning watch polling session")
-    p.add_argument("--poll-interval", type=int, default=300, help="Seconds between polls in --watch mode (default: 300 = 5m aligned)")
+    p.add_argument("--poll-interval", type=int, default=300, help="Base seconds between polls after fast window in --watch mode (default: 300 = 5m aligned)")
+    p.add_argument("--fast-poll-interval", type=int, default=60, help="Fast opening-window poll interval in seconds before --fast-poll-until (default: 60 = 1m aligned; 0 disables)")
+    p.add_argument("--fast-poll-until", default="11:00", help="End time HH:MM IST for fast opening-window polling in --watch mode (default: 11:00)")
     p.add_argument("--watch-until", default="", help="Stop time HH:MM IST for --watch mode (e.g., 10:35 or 11:30; default: market close)")
     p.add_argument("--dedup-emails", dest="dedup_emails", action="store_true", default=None,
                    help="Only email when a NEW signal or WATCH->TRIGGERED upgrade appears (default: ON in --watch, OFF in single scan)")
