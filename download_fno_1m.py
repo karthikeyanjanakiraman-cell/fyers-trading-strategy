@@ -41,32 +41,56 @@ def _load_system7_engine():
         mod = importlib.util.module_from_spec(spec)
         sys.modules["System7_RVOL_ORB"] = mod
         spec.loader.exec_module(mod)
+        print(f"[F&O 1m Downloader] Loaded engine from SYSTEM7_ENGINE_FILE: {env_path}", flush=True)
         return mod
     try:
         import System7_RVOL_ORB as mod
         return mod
     except ModuleNotFoundError:
         pass
-    for root_dir in (SCRIPT_DIR, os.path.join(SCRIPT_DIR, "public")):
-        if not os.path.isdir(root_dir):
-            continue
-        for fname in sorted(os.listdir(root_dir)):
-            if not fname.endswith(".py") or fname.startswith(("backtest_", "download_")):
+
+    self_path = os.path.abspath(__file__)
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "data"}
+    found_py = []
+    candidates = []
+    for root, dirs, files in os.walk(SCRIPT_DIR):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fn in sorted(files):
+            if not fn.endswith(".py"):
                 continue
-            fpath = os.path.join(root_dir, fname)
+            fpath = os.path.abspath(os.path.join(root, fn))
+            if fpath == self_path:
+                continue
+            rel = os.path.relpath(fpath, SCRIPT_DIR)
+            found_py.append(rel)
             try:
                 with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
-                    head = fh.read(20000)
-                if "fetch_upstox_candles" in head and "load_nse_universe" in head:
-                    spec = importlib.util.spec_from_file_location("System7_RVOL_ORB", fpath)
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules["System7_RVOL_ORB"] = mod
-                    spec.loader.exec_module(mod)
-                    print(f"[F&O 1m Downloader] Auto-detected engine: {fname}", flush=True)
-                    return mod
+                    src = fh.read()
+                if "def fetch_upstox_candles(" in src and "def load_nse_universe(" in src:
+                    prio = (
+                        0 if fn == "System7_RVOL_ORB.py" else 1,
+                        0 if "SYSTEM 7" in src else 1,
+                        0 if root == SCRIPT_DIR else 1,
+                        rel,
+                    )
+                    candidates.append((prio, fpath, rel))
             except Exception:
                 continue
-    raise ModuleNotFoundError("Could not find System7_RVOL_ORB.py / System5.py in repo root.")
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        _, best_path, best_rel = candidates[0]
+        spec = importlib.util.spec_from_file_location("System7_RVOL_ORB", best_path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["System7_RVOL_ORB"] = mod
+        spec.loader.exec_module(mod)
+        print(f"[F&O 1m Downloader] Auto-detected engine: {best_rel}", flush=True)
+        return mod
+
+    raise ModuleNotFoundError(
+        f"Could not find System7_RVOL_ORB.py / System5.py in {SCRIPT_DIR}. "
+        f"Python files found: {found_py or 'none'}"
+    )
 
 
 s7 = _load_system7_engine()
