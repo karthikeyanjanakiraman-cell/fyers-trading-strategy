@@ -1,0 +1,115 @@
+name: Download 1-Year F&O 1m Data
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Lookback Calendar Days (365 = 1 Full Year)'
+        required: true
+        default: '365'
+        type: string
+      start_date:
+        description: 'Optional Start Date (YYYY-MM-DD — overrides days)'
+        required: false
+        default: ''
+        type: string
+      end_date:
+        description: 'Optional End Date (YYYY-MM-DD — defaults to today IST)'
+        required: false
+        default: ''
+        type: string
+      trading_mode:
+        description: 'Universe to Download'
+        required: true
+        default: 'STOCK_FNO'
+        type: choice
+        options:
+          - STOCK_FNO
+          - BOTH
+          - INDEX_OPTIONS
+      gzip_compress:
+        description: 'Compress CSV files (.csv.gz — ~6x smaller)'
+        required: false
+        default: true
+        type: boolean
+      track_symbol:
+        description: 'Optional Symbol Filter (e.g. RELIANCE,TCS)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  download_dataset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Initialize Python 3.11 Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Pip Wheelhouse
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-download-1m-v1
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Download 1-Year NSE F&O 1-Minute Dataset
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          PARAM_DAYS: ${{ github.event.inputs.days || inputs.days }}
+          PARAM_START: ${{ github.event.inputs.start_date || inputs.start_date }}
+          PARAM_END: ${{ github.event.inputs.end_date || inputs.end_date }}
+          PARAM_MODE: ${{ github.event.inputs.trading_mode || inputs.trading_mode }}
+          PARAM_GZIP: ${{ github.event.inputs.gzip_compress || inputs.gzip_compress }}
+          PARAM_TRACK: ${{ github.event.inputs.track_symbol || inputs.track_symbol }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=("--mode" "$PARAM_MODE" "--days" "${PARAM_DAYS:-365}" "--out-dir" "data/fno_1m" "--workers" "8")
+
+          if [ -n "$PARAM_START" ]; then
+            EXTRA_ARGS+=("--start-date" "$PARAM_START")
+          fi
+          if [ -n "$PARAM_END" ]; then
+            EXTRA_ARGS+=("--end-date" "$PARAM_END")
+          fi
+          if [ "$PARAM_GZIP" = "false" ]; then
+            EXTRA_ARGS+=("--no-gzip")
+          else
+            EXTRA_ARGS+=("--gzip")
+          fi
+          if [ -n "$PARAM_TRACK" ]; then
+            EXTRA_ARGS+=("--track" "$PARAM_TRACK")
+          fi
+
+          python -u download_fno_1m.py "${EXTRA_ARGS[@]}" | tee download_fno_1m.log
+
+          {
+            echo "## 1-Year F&O 1m Dataset Summary"
+            echo '```text'
+            tail -n 20 download_fno_1m.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload 1-Year F&O 1m Dataset Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fno-1m-dataset
+          path: |
+            data/fno_1m/
+            download_fno_1m.log
+          retention-days: 14
+          if-no-files-found: ignore
