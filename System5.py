@@ -152,6 +152,25 @@ DEFAULT_WATCH_UNTIL = "10:35"
 DEFAULT_PREFILTER_RVOL_FACTOR = 0.72
 VALID_CLI_MODES = ("STOCK_FNO", "CASH_EQUITY", "INDEX_OPTIONS", "BOTH")
 
+# ==============================================================================
+# EXCLUSIVE STRATEGY SWITCH: 09:38 AM VolPace + Range Fuel (218 NSE F&O Stocks)
+# ==============================================================================
+# By default True: runs ONLY the 09:38 AM IST VolPace + Range Fuel F&O stock
+# logic (starts at 09:38 IST, evaluates all NSE F&O stocks, prints + saves HTML
+# + sends Email/Telegram), and skips ALL other logics (10-Pillar / ORB / UOA /
+# Index Options). Set to False to run the legacy System 7 v3 10-Pillar engine.
+USE_VOLPACE_RANGE_FUEL_ONLY = True
+
+VOLPACE_START_MIN = 9 * 60 + 38         # 09:38 IST trigger time
+VOLPACE_START_TIME = "09:38"
+VOLPACE_START_BUFFER_SEC = 6            # Buffer past 09:38:00 so 09:37 1m bar is closed
+VOLPACE_C35_MAX_BAR_MIN = 9 * 60 + 34   # Last 1m bar closing at 09:35:00 IST
+VOLPACE_C38_MAX_BAR_MIN = 9 * 60 + 37   # Last 1m bar closing at 09:38:00 IST
+VOLPACE_LOOKBACK_DAYS = 20              # Strictly prior 20 completed daily sessions
+VOLPACE_MAX_ABS_GAP_PCT = 0.35          # Gate 1: |Gap%| <= 0.35%
+VOLPACE_MIN_RANGE_FUEL_PCT = 0.0        # Gate 2: RangeFuelRem% > 0.0%
+VOLPACE_CANDLE_FETCH_WORKERS = 16
+
 # Volatility-honest structural SL bounds (auto-scales lots so exact rupee risk stays strictly 1%!)
 SL_PROFILES = {
     "CASH_EQUITY":         {"atr_frac": 0.15, "min_pct": 0.0035, "max_pct": 0.0125, "default_exit": "eod"},
@@ -466,8 +485,20 @@ def compute_daily_atr_by_session(daily_bars):
         turn_win = [t for t in day_turns_cr[max(0, idx - 13): idx + 1] if t > 0.0]
         avg_daily_turn_cr = (sum(turn_win) / float(len(turn_win))) if turn_win else 0.0
 
+        # Strictly causal 20-day Average Daily Volume (V20) & ADR20% for 09:38 VolPace + Range Fuel
+        d20_lo = max(0, idx - (VOLPACE_LOOKBACK_DAYS - 1))
+        d20_vols = [vols[j] for j in range(d20_lo, idx + 1) if vols[j] > 0.0]
+        v20 = (sum(d20_vols) / float(len(d20_vols))) if d20_vols else 0.0
+        d20_rng_pcts = [
+            ((highs[j] - lows[j]) / opens[j]) * 100.0
+            for j in range(d20_lo, idx + 1)
+            if opens[j] > 0.0
+        ]
+        adr20_pct = (sum(d20_rng_pcts) / float(len(d20_rng_pcts))) if d20_rng_pcts else 0.0
+
         return {
             "daily_atr14": round(prev_atr, 2),
+            "prev_sess": ordered[idx]["sess"],
             "prev_open": round(prev_o, 2),
             "prev_close": round(prev_c, 2),
             "prev_high": round(prev_h, 2),
@@ -476,6 +507,9 @@ def compute_daily_atr_by_session(daily_bars):
             "daily_atr_pct": round((prev_atr / max(prev_c, EPS)) * 100.0, 2),
             "daily_ema20": round(float(ema20s[idx]), 2) if idx < len(ema20s) else round(prev_c, 2),
             "avg_daily_turn_cr": round(avg_daily_turn_cr, 2),
+            "v20": round(v20, 2),
+            "adr20_pct": round(adr20_pct, 4),
+            "v20_sessions": len(d20_rng_pcts),
             # Global Quant & Market Profile Context
             "crabel_stretch": round(crabel_stretch, 2),
             "is_nr7": bool(is_nr7),
@@ -763,14 +797,17 @@ def _http_get_bytes(url: str, headers=None, timeout: int = 25, retries: int = 2)
     return b""
 
 
-def _upstox_get_json(url: str, timeout: int = 20, retries: int = 3):
+def _upstox_get_json(url: str, timeout: int = 20, retries: int = 3, allow_public: bool = False):
     tok = get_upstox_token()
-    if not tok:
+    if (not tok) and (not allow_public):
         return None
+    hdrs = {"Accept": "application/json"}
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
     try:
         raw = _http_get_bytes(
             url,
-            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+            headers=hdrs,
             timeout=timeout,
             retries=retries,
         )
@@ -936,9 +973,9 @@ def load_nse_universe(ref_date=None):
 
 
 def fetch_upstox_candles(instrument_key: str, interval: str, from_d: date, to_d: date,
-                         include_intraday: bool = True, cutoff_dt=None):
+                         include_intraday: bool = True, cutoff_dt=None, allow_public: bool = False):
     """Fetch sorted OHLCV bars strictly from Upstox v2 API."""
-    if not instrument_key or not get_upstox_token():
+    if not instrument_key or ((not get_upstox_token()) and (not allow_public)):
         return []
     enc_k = urllib.parse.quote(instrument_key, safe="")
     today_d = datetime.now(IST).date()
@@ -950,14 +987,14 @@ def fetch_upstox_candles(instrument_key: str, interval: str, from_d: date, to_d:
     while cur_end >= from_d:
         cur_start = max(from_d, cur_end - timedelta(days=chunk_days))
         url_h = f"{API_HOST}/v2/historical-candle/{enc_k}/{interval}/{cur_end:%Y-%m-%d}/{cur_start:%Y-%m-%d}"
-        js = _upstox_get_json(url_h, timeout=20, retries=3)
+        js = _upstox_get_json(url_h, timeout=20, retries=3, allow_public=allow_public)
         if isinstance(js, dict):
             raw_rows.extend((js.get("data") or {}).get("candles") or [])
         cur_end = cur_start - timedelta(days=1)
 
     if include_intraday and (not is_daily) and to_d >= today_d:
         url_i = f"{API_HOST}/v2/historical-candle/intraday/{enc_k}/{interval}"
-        js_i = _upstox_get_json(url_i, timeout=16, retries=2)
+        js_i = _upstox_get_json(url_i, timeout=16, retries=2, allow_public=allow_public)
         if isinstance(js_i, dict):
             raw_rows.extend((js_i.get("data") or {}).get("candles") or [])
 
@@ -1004,13 +1041,13 @@ _CACHE_LOCK = threading.Lock()
 
 
 def fetch_upstox_intraday_candles(instrument_key: str, interval: str = "1minute",
-                                  target_d=None, cutoff_dt=None):
+                                  target_d=None, cutoff_dt=None, allow_public: bool = False):
     """Fetch ONLY today's intraday OHLCV bars (1 lightweight Upstox v2 call — zero historical chunks)."""
-    if not instrument_key or not get_upstox_token():
+    if not instrument_key or ((not get_upstox_token()) and (not allow_public)):
         return []
     enc_k = urllib.parse.quote(instrument_key, safe="")
     url_i = f"{API_HOST}/v2/historical-candle/intraday/{enc_k}/{interval}"
-    js_i = _upstox_get_json(url_i, timeout=16, retries=2)
+    js_i = _upstox_get_json(url_i, timeout=16, retries=2, allow_public=allow_public)
     raw_rows = ((js_i.get("data") or {}).get("candles") or []) if isinstance(js_i, dict) else []
     if not raw_rows:
         return []
@@ -9784,6 +9821,898 @@ def run_watch(args):
         print("\n[System 7 v3 WATCH] Stopped by user.")
 
 
+# ==============================================================================
+# 6B. EXCLUSIVE 09:38 AM VOLPACE + RANGE FUEL ENGINE (218 NSE F&O STOCKS)
+# ==============================================================================
+def compute_volpace_prior_stats(daily_bars, target_sess: str,
+                                lookback_days: int = VOLPACE_LOOKBACK_DAYS):
+    """
+    Compute strictly CAUSAL prior-session stats from completed daily bars (< target_sess):
+      - prev_close : yesterday's closing price
+      - v20        : 20-day average daily volume
+      - adr20_pct  : 20-day average daily intraday range % = mean((H - L) / O * 100)
+    """
+    if not daily_bars or not target_sess:
+        return None
+    prior = sorted(
+        [b for b in daily_bars if str(b.get("sess") or "") < str(target_sess)],
+        key=lambda b: str(b["sess"]),
+    )
+    if not prior:
+        return None
+    win = prior[-max(1, int(lookback_days or VOLPACE_LOOKBACK_DAYS)):]
+    prev_bar = win[-1]
+    prev_close = float(prev_bar.get("c") or 0.0)
+    if prev_close <= 0.0:
+        return None
+    vols = [float(b.get("v") or 0.0) for b in win if float(b.get("v") or 0.0) > 0.0]
+    rng_pcts = [
+        ((float(b["h"]) - float(b["l"])) / float(b["o"])) * 100.0
+        for b in win
+        if float(b.get("o") or 0.0) > 0.0 and float(b.get("h") or 0.0) >= float(b.get("l") or 0.0)
+    ]
+    if not vols or not rng_pcts:
+        return None
+    return {
+        "prev_sess": str(prev_bar["sess"]),
+        "prev_close": prev_close,
+        "v20": sum(vols) / float(len(vols)),
+        "adr20_pct": sum(rng_pcts) / float(len(rng_pcts)),
+        "sessions_used": len(win),
+    }
+
+
+def evaluate_volpace_range_fuel_stock(
+    symbol: str,
+    bars_1m,
+    target_sess: str,
+    prior_stats: dict,
+    target_meta=None,
+    *,
+    cutoff_bar_min: int = VOLPACE_C38_MAX_BAR_MIN,
+    c35_bar_min: int = VOLPACE_C35_MAX_BAR_MIN,
+    max_abs_gap_pct: float = VOLPACE_MAX_ABS_GAP_PCT,
+    min_range_fuel_pct: float = VOLPACE_MIN_RANGE_FUEL_PCT,
+):
+    """
+    Strictly causal 09:38 AM VolPace + Range Fuel evaluator (zero indicators, zero lookahead):
+      Window: Completed 1m bars from 09:15 (min=555) through cutoff_bar_min (09:37 -> min=577, closing at 09:38:00).
+      Gate 1 (Flat Open & Green Momentum):
+        |Gap%| <= 0.35%  AND  C@09:35 > Open  AND  C@09:38 > Open
+      Gate 2 (Unspent Room):
+        RangeFuelRem% = 100 - (Range38% / ADR20% * 100) > 0%
+      Primary Rank Key:
+        VolPace% = (MorningVol_0915_0938 / V20) * 100  (descending) -> Pick #1!
+    """
+    if not prior_stats or not bars_1m or not target_sess:
+        return None
+    prev_close = float(prior_stats.get("prev_close") or 0.0)
+    v20 = float(prior_stats.get("v20") or 0.0)
+    adr20_pct = float(prior_stats.get("adr20_pct") or 0.0)
+    if prev_close <= 0.0 or v20 <= 0.0 or adr20_pct <= 0.0:
+        return None
+
+    day_all = sorted(
+        [
+            b for b in bars_1m
+            if str(b.get("sess") or "") == str(target_sess)
+            and SESSION_OPEN_MIN <= int(b.get("min") or -1) < SESSION_CLOSE_MIN
+        ],
+        key=lambda b: int(b["min"]),
+    )
+    if not day_all:
+        return None
+
+    eff_cut = int(cutoff_bar_min)
+    eff_c35 = min(eff_cut, int(c35_bar_min))
+    win_38 = [b for b in day_all if int(b["min"]) <= eff_cut]
+    if not win_38:
+        return None
+    c35_bars = [b for b in win_38 if int(b["min"]) <= eff_c35]
+    if not c35_bars:
+        return None
+
+    o0 = float(win_38[0]["o"])
+    if o0 <= 0.0:
+        return None
+    c35 = float(c35_bars[-1]["c"])
+    c38 = float(win_38[-1]["c"])
+    hi38 = max(float(b["h"]) for b in win_38)
+    lo38 = min(float(b["l"]) for b in win_38)
+    vol38 = sum(float(b.get("v") or 0.0) for b in win_38)
+
+    gap_pct = ((o0 - prev_close) / prev_close) * 100.0
+    mv35_pct = ((c35 - o0) / o0) * 100.0
+    mv38_pct = ((c38 - o0) / o0) * 100.0
+    range38_pct = ((hi38 - lo38) / o0) * 100.0
+    range_used_pct = (range38_pct / adr20_pct) * 100.0
+    range_fuel_rem_pct = 100.0 - range_used_pct
+    vol_pace_pct = (vol38 / v20) * 100.0
+
+    gate_gap_ok = abs(gap_pct) <= (float(max_abs_gap_pct) + 1e-9)
+    gate_c35_ok = c35 > o0
+    gate_c38_ok = c38 > o0
+    gate1_ok = bool(gate_gap_ok and gate_c35_ok and gate_c38_ok)
+    gate2_ok = bool(range_fuel_rem_pct > float(min_range_fuel_pct))
+    qualified = bool(gate1_ok and gate2_ok)
+
+    # Informational post-09:38 live/session tracking (never alters 09:38 entry or ranking)
+    ltp = float(day_all[-1]["c"])
+    ltp_min = int(day_all[-1]["min"])
+    post_bars = [b for b in day_all if int(b["min"]) > eff_cut]
+    post_ret_pct = ((ltp - c38) / max(c38, EPS)) * 100.0
+    post_eod_bars = [b for b in post_bars if int(b["min"]) <= EOD_EXIT_CASH_MIN]
+    eod_px = float(post_eod_bars[-1]["c"]) if post_eod_bars else ltp
+    eod_ret_pct = ((eod_px - c38) / max(c38, EPS)) * 100.0
+    post_hi = max([c38] + [float(b["h"]) for b in post_bars])
+    post_lo = min([c38] + [float(b["l"]) for b in post_bars])
+    post_max_gain_pct = ((post_hi - c38) / max(c38, EPS)) * 100.0
+    post_max_dd_pct = ((post_lo - c38) / max(c38, EPS)) * 100.0
+
+    sec = (
+        str(target_meta.get("sector"))
+        if isinstance(target_meta, dict) and target_meta.get("sector")
+        else get_stock_sector(symbol)
+    )
+    fail_reasons = []
+    if not gate_gap_ok:
+        fail_reasons.append(f"|Gap| {abs(gap_pct):.2f}%>{max_abs_gap_pct:.2f}%")
+    if not gate_c35_ok:
+        fail_reasons.append("Mv@35<=0")
+    if not gate_c38_ok:
+        fail_reasons.append("Mv@38<=0")
+    if not gate2_ok:
+        fail_reasons.append(f"Fuel {range_fuel_rem_pct:.1f}%<=0%")
+
+    return {
+        "symbol": symbol,
+        "sector": sec,
+        "sess": str(target_sess),
+        "prev_sess": str(prior_stats.get("prev_sess") or ""),
+        "prev_close": round(prev_close, 2),
+        "open_px": round(o0, 2),
+        "c35_px": round(c35, 2),
+        "entry_px": round(c38, 2),
+        "hi38_px": round(hi38, 2),
+        "lo38_px": round(lo38, 2),
+        "ltp": round(ltp, 2),
+        "ltp_time": _fmt_min(ltp_min),
+        "gap_pct": round(gap_pct, 2),
+        "mv35_pct": round(mv35_pct, 2),
+        "mv38_pct": round(mv38_pct, 2),
+        "range38_pct": round(range38_pct, 2),
+        "adr20_pct": round(adr20_pct, 2),
+        "range_used_pct": round(range_used_pct, 1),
+        "range_fuel_pct": round(range_fuel_rem_pct, 1),
+        "vol38": int(round(vol38)),
+        "v20": int(round(v20)),
+        "vol_pace_pct": round(vol_pace_pct, 1),
+        "bars_38": len(win_38),
+        "last_bar_min": int(win_38[-1]["min"]),
+        "gate_gap_ok": gate_gap_ok,
+        "gate_c35_ok": gate_c35_ok,
+        "gate_c38_ok": gate_c38_ok,
+        "gate1_ok": gate1_ok,
+        "gate2_ok": gate2_ok,
+        "qualified": qualified,
+        "fail_reason": ", ".join(fail_reasons),
+        "post_ret_pct": round(post_ret_pct, 2),
+        "eod_px": round(eod_px, 2),
+        "eod_ret_pct": round(eod_ret_pct, 2),
+        "post_max_gain_pct": round(post_max_gain_pct, 2),
+        "post_max_dd_pct": round(post_max_dd_pct, 2),
+        "_has_post_bars": bool(post_bars),
+        "_vol_pace_raw": float(vol_pace_pct),
+        "_fuel_raw": float(range_fuel_rem_pct),
+        "_mv38_raw": float(mv38_pct),
+    }
+
+
+def rank_volpace_range_fuel_candidates(rows):
+    """
+    Rank qualifying stocks strictly by VolPace% descending (Rank #1 = primary trade).
+    Returns (ranked_qualifiers, all_rows).
+    """
+    all_rows = [r for r in (rows or []) if isinstance(r, dict)]
+    quals = [r for r in all_rows if r.get("qualified")]
+    quals.sort(
+        key=lambda r: (
+            -float(r.get("_vol_pace_raw") if r.get("_vol_pace_raw") is not None else r.get("vol_pace_pct") or 0.0),
+            -float(r.get("_fuel_raw") if r.get("_fuel_raw") is not None else r.get("range_fuel_pct") or 0.0),
+            -float(r.get("_mv38_raw") if r.get("_mv38_raw") is not None else r.get("mv38_pct") or 0.0),
+            str(r.get("symbol") or ""),
+        )
+    )
+    ranked = []
+    for idx, r in enumerate(quals, 1):
+        rr = dict(r)
+        rr["rank"] = idx
+        rr["is_top1"] = (idx == 1)
+        ranked.append(rr)
+    return ranked, all_rows
+
+
+def _fetch_volpace_stock_data(
+    target,
+    target_d: date,
+    baseline_symbols: dict = None,
+    cutoff_dt=None,
+):
+    """
+    Fetch prior 20-day V20/ADR20 stats + target day's 1m candles for a single NSE F&O stock.
+    Reuses pre-market baseline daily_ctx when v20 & adr20_pct are present; otherwise fetches daily bars directly.
+    Works seamlessly both with UPSTOX_ACCESS_TOKEN and on public Upstox v2 candle endpoints.
+    """
+    sym = str(target.get("symbol") or "").strip().upper()
+    ikey = str(target.get("instrument_key") or "").strip()
+    if not sym or not ikey:
+        return None
+    target_sess = target_d.strftime("%Y-%m-%d")
+    prior_stats = None
+
+    base_rec = (baseline_symbols or {}).get(ikey) if isinstance(baseline_symbols, dict) else None
+    if isinstance(base_rec, dict):
+        dctx = base_rec.get("daily_ctx") or {}
+        cand = dctx.get(target_sess) or dctx.get("__LATEST__")
+        if (
+            isinstance(cand, dict)
+            and float(cand.get("v20") or 0.0) > 0.0
+            and float(cand.get("adr20_pct") or 0.0) > 0.0
+            and float(cand.get("prev_close") or 0.0) > 0.0
+            and (not cand.get("prev_sess") or str(cand.get("prev_sess")) < target_sess)
+        ):
+            prior_stats = {
+                "prev_sess": str(cand.get("prev_sess") or ""),
+                "prev_close": float(cand["prev_close"]),
+                "v20": float(cand["v20"]),
+                "adr20_pct": float(cand["adr20_pct"]),
+                "sessions_used": int(cand.get("v20_sessions") or VOLPACE_LOOKBACK_DAYS),
+            }
+
+    if prior_stats is None:
+        from_daily = target_d - timedelta(days=55)
+        to_daily = target_d - timedelta(days=1)
+        bdaily = fetch_upstox_candles(
+            ikey, "day", from_daily, to_daily, include_intraday=False, allow_public=True,
+        )
+        prior_stats = compute_volpace_prior_stats(bdaily, target_sess, lookback_days=VOLPACE_LOOKBACK_DAYS)
+
+    if not prior_stats:
+        return None
+
+    today_d = datetime.now(IST).date()
+    if target_d >= today_d:
+        bars_1m = fetch_upstox_intraday_candles(
+            ikey, "1minute", target_d=target_d, cutoff_dt=cutoff_dt, allow_public=True,
+        )
+    else:
+        bars_1m = fetch_upstox_candles(
+            ikey, "1minute", target_d, target_d, include_intraday=False,
+            cutoff_dt=cutoff_dt, allow_public=True,
+        )
+    if not bars_1m:
+        return None
+    return sym, bars_1m, prior_stats, target
+
+
+def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None):
+    sep = "=" * 96
+    print(f"\n{sep}")
+    print(f"VOLPACE + RANGE FUEL (09:38 AM IST EXCLUSIVE) | {snap_label}")
+    print(
+        f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)} | "
+        f"Gates: |Gap|<={VOLPACE_MAX_ABS_GAP_PCT:.2f}%, C35>O0 & C38>O0, Fuel>{VOLPACE_MIN_RANGE_FUEL_PCT:.0f}% | Sort: VolPace% DESC"
+    )
+    print(sep)
+    if not ranked:
+        print("  STAND ASIDE — 0 stocks passed both VolPace+Momentum (Gate 1) & Unspent Range Fuel (Gate 2) at 09:38.")
+        if all_rows:
+            near = sorted(
+                [r for r in all_rows if r.get("gate1_ok")],
+                key=lambda r: -float(r.get("vol_pace_pct") or 0.0),
+            )[:5]
+            if near:
+                print("\n  Top Gate-1 stocks exhausted on Range Fuel:")
+                for r in near:
+                    print(
+                        f"    {r['symbol']:<12} VolPace {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
+                        f"Gap {r['gap_pct']:+.2f}% | Mv35 {r['mv35_pct']:+.2f}% | Mv38 {r['mv38_pct']:+.2f}%"
+                    )
+        print(sep + "\n")
+        return
+
+    top1 = ranked[0]
+    live_tag = (
+        f" | LTP {top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since 09:38 @ {top1['ltp_time']})"
+        if top1.get("_has_post_bars")
+        else ""
+    )
+    print(
+        f"  >>> #1 PRIMARY TRADE PICK: {top1['symbol']} [{top1['sector']}] | "
+        f"VolPace {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | "
+        f"Entry @09:38 {top1['entry_px']:.2f} | Gap {top1['gap_pct']:+.2f}% | "
+        f"Mv35 {top1['mv35_pct']:+.2f}% -> Mv38 {top1['mv38_pct']:+.2f}%{live_tag}"
+    )
+    print("-" * 96)
+    has_post = any(r.get("_has_post_bars") for r in ranked)
+    if has_post:
+        print(
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>8} {'FUEL%':>7} "
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@38':>7} {'ENT@38':>9} {'LTP':>9} {'POST38':>8}"
+        )
+        for r in ranked[:15]:
+            mark = "*" if r.get("is_top1") else " "
+            print(
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
+                f"{r['vol_pace_pct']:7.1f}% {r['range_fuel_pct']:6.1f}% "
+                f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
+                f"{r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+7.2f}%"
+            )
+    else:
+        print(
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>8} {'FUEL%':>7} "
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@38':>7} {'ENT@38':>9} {'OPEN':>9} {'ADR20%':>7}"
+        )
+        for r in ranked[:15]:
+            mark = "*" if r.get("is_top1") else " "
+            print(
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
+                f"{r['vol_pace_pct']:7.1f}% {r['range_fuel_pct']:6.1f}% "
+                f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
+                f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['adr20_pct']:6.2f}%"
+            )
+    print(sep + "\n")
+
+
+def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None) -> str:
+    has_post = any(r.get("_has_post_bars") for r in (ranked or []))
+    if ranked:
+        top1 = ranked[0]
+        top_sym = html_lib.escape(top1["symbol"])
+        top_sec = html_lib.escape(top1["sector"])
+        post_chip = (
+            f"<span class='chip'><b>Live LTP ({html_lib.escape(top1['ltp_time'])})</b>: "
+            f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since 09:38)</span>"
+            if top1.get("_has_post_bars")
+            else ""
+        )
+        hero_html = f"""
+        <div class="hero-card">
+          <div class="hero-tag">#1 PRIMARY PICK · HIGHEST VOLPACE</div>
+          <div class="hero-title">{top_sym} <span class="sec-badge">{top_sec}</span></div>
+          <div class="chips">
+            <span class="chip accent"><b>VolPace</b>: {top1['vol_pace_pct']:.1f}%</span>
+            <span class="chip good"><b>Range Fuel Left</b>: {top1['range_fuel_pct']:.1f}%</span>
+            <span class="chip"><b>Entry @09:38</b>: Rs.{top1['entry_px']:.2f}</span>
+            <span class="chip"><b>Gap</b>: {top1['gap_pct']:+.2f}%</span>
+            <span class="chip"><b>Mv @09:35</b>: {top1['mv35_pct']:+.2f}%</span>
+            <span class="chip"><b>Mv @09:38</b>: {top1['mv38_pct']:+.2f}%</span>
+            <span class="chip"><b>ADR20</b>: {top1['adr20_pct']:.2f}%</span>
+            {post_chip}
+          </div>
+        </div>"""
+    else:
+        hero_html = """
+        <div class="hero-card stand-aside">
+          <div class="hero-tag">NO QUALIFYING STOCKS AT 09:38 IST</div>
+          <div class="hero-title">STAND ASIDE TODAY (0 Qualifiers)</div>
+          <div class="sub">No NSE F&O stock simultaneously satisfied Flat Open + Green Momentum (Gate 1) and Positive Range Fuel Remaining (Gate 2).</div>
+        </div>"""
+
+    rows_html = []
+    for r in (ranked or []):
+        row_cls = "top1-row" if r.get("is_top1") else ""
+        post_td = (
+            f"<td>{r['ltp']:.2f}</td><td class='{'pos' if r['post_ret_pct'] >= 0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>"
+            if has_post
+            else f"<td>{r['open_px']:.2f}</td><td>{r['adr20_pct']:.2f}%</td>"
+        )
+        rows_html.append(
+            f"<tr class='{row_cls}'>"
+            f"<td><b>#{r['rank']}</b></td>"
+            f"<td><b>{html_lib.escape(r['symbol'])}</b></td>"
+            f"<td>{html_lib.escape(r['sector'])}</td>"
+            f"<td class='vp'><b>{r['vol_pace_pct']:.1f}%</b></td>"
+            f"<td class='pos'>{r['range_fuel_pct']:.1f}%</td>"
+            f"<td>{r['gap_pct']:+.2f}%</td>"
+            f"<td class='pos'>{r['mv35_pct']:+.2f}%</td>"
+            f"<td class='pos'>{r['mv38_pct']:+.2f}%</td>"
+            f"<td><b>{r['entry_px']:.2f}</b></td>"
+            f"{post_td}"
+            f"</tr>"
+        )
+
+    extra_cols = "<th>LTP</th><th>Post-09:38</th>" if has_post else "<th>Open</th><th>ADR20%</th>"
+    table_html = (
+        f"""
+        <table>
+          <thead>
+            <tr>
+              <th>#</th><th>Symbol</th><th>Sector</th><th>VolPace%</th><th>Fuel Left</th>
+              <th>Gap%</th><th>Mv@09:35</th><th>Mv@09:38</th><th>Entry@09:38</th>{extra_cols}
+            </tr>
+          </thead>
+          <tbody>{"".join(rows_html)}</tbody>
+        </table>"""
+        if rows_html
+        else "<p class='empty'>0 qualifiers matched at 09:38 IST.</p>"
+    )
+
+    bt_html = ""
+    if isinstance(backtest_summary, dict) and backtest_summary.get("text"):
+        bt_html = f"""
+        <div class="bt-box">
+          <div class="bt-title">09:38 VolPace + Range Fuel Backtest Summary</div>
+          <pre>{html_lib.escape(backtest_summary['text'])}</pre>
+        </div>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>VolPace + Range Fuel 09:38 | {html_lib.escape(snap_label)}</title>
+<style>
+  body {{ margin:0; padding:18px; background:#0b1220; color:#e5e7eb; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  .wrap {{ max-width:1040px; margin:0 auto; }}
+  .header {{ background:linear-gradient(135deg,#0f172a,#172554); border:1px solid #1e3a8a; border-radius:12px; padding:16px 20px; margin-bottom:14px; }}
+  .header h1 {{ margin:0 0 6px; font-size:20px; color:#f8fafc; }}
+  .meta {{ font-size:13px; color:#93c5fd; }}
+  .hero-card {{ background:#111827; border:1px solid #2563eb; border-left:5px solid #3b82f6; border-radius:12px; padding:16px 18px; margin-bottom:16px; }}
+  .hero-card.stand-aside {{ border-color:#64748b; border-left-color:#94a3b8; }}
+  .hero-tag {{ font-size:11px; letter-spacing:0.08em; font-weight:700; color:#60a5fa; margin-bottom:4px; }}
+  .hero-title {{ font-size:22px; font-weight:800; color:#ffffff; margin-bottom:10px; }}
+  .sec-badge {{ font-size:12px; font-weight:600; background:#1e293b; color:#cbd5e1; padding:3px 8px; border-radius:6px; vertical-align:middle; }}
+  .chips {{ display:flex; flex-wrap:wrap; gap:8px; }}
+  .chip {{ background:#1e293b; border:1px solid #334155; padding:5px 10px; border-radius:8px; font-size:13px; }}
+  .chip.accent {{ background:#172554; border-color:#3b82f6; color:#93c5fd; }}
+  .chip.good {{ background:#052e16; border-color:#16a34a; color:#86efac; }}
+  table {{ width:100%; border-collapse:collapse; background:#111827; border-radius:10px; overflow:hidden; border:1px solid #1f2937; font-size:13px; }}
+  th {{ background:#1e293b; color:#cbd5e1; text-align:left; padding:10px 8px; font-weight:700; border-bottom:1px solid #334155; }}
+  td {{ padding:9px 8px; border-bottom:1px solid #1f2937; color:#e5e7eb; }}
+  tr.top1-row {{ background:rgba(37,99,235,0.16); }}
+  td.vp {{ color:#60a5fa; }}
+  td.pos {{ color:#4ade80; }}
+  td.neg {{ color:#f87171; }}
+  .rules {{ margin-top:14px; font-size:12px; color:#94a3b8; }}
+  .bt-box {{ margin-top:16px; background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; }}
+  .bt-title {{ font-weight:700; color:#93c5fd; margin-bottom:8px; }}
+  pre {{ margin:0; white-space:pre-wrap; font-size:12px; color:#e2e8f0; }}
+  .sub, .empty {{ color:#94a3b8; font-size:13px; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <h1>VolPace + Range Fuel · 09:38 AM Exclusive F&O Scanner</h1>
+      <div class="meta">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)} | Mode: EXCLUSIVE (all other strategies disabled)</div>
+    </div>
+    {hero_html}
+    {table_html}
+    {bt_html}
+    <div class="rules">
+      Rules: Strictly causal 09:15-09:38 window (bars &lt; 09:38). Gate 1: |Gap%| &lt;= {VOLPACE_MAX_ABS_GAP_PCT:.2f}%, Close@09:35 &gt; Open &amp; Close@09:38 &gt; Open. Gate 2: RangeFuelLeft% &gt; {VOLPACE_MIN_RANGE_FUEL_PCT:.0f}% vs 20-day ADR. Ranked descending by VolPace% (MorningVol / 20-day Avg Daily Vol).
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def send_volpace_telegram(ranked, total_scanned: int, snap_label: str) -> bool:
+    bot_tok = (os.environ.get(ENV_TELEGRAM_TOKEN) or "").strip()
+    chat_id = (os.environ.get(ENV_TELEGRAM_CHAT_ID) or "").strip()
+    if not (bot_tok and chat_id):
+        return False
+
+    if ranked:
+        top1 = ranked[0]
+        lines = [
+            f"09:38 VolPace + Range Fuel [{snap_label}]",
+            f"Scanned {total_scanned} NSE F&O | Qualified: {len(ranked)}",
+            "",
+            f"#1 PICK: {top1['symbol']} ({top1['sector']})",
+            f"VolPace: {top1['vol_pace_pct']:.1f}% | Fuel Left: {top1['range_fuel_pct']:.1f}%",
+            f"Entry @09:38: {top1['entry_px']:.2f} | Gap: {top1['gap_pct']:+.2f}%",
+            f"Mv@35: {top1['mv35_pct']:+.2f}% -> Mv@38: {top1['mv38_pct']:+.2f}%",
+        ]
+        if len(ranked) > 1:
+            lines.append("")
+            lines.append("Other Top Qualifiers:")
+            for r in ranked[1:6]:
+                lines.append(
+                    f"#{r['rank']} {r['symbol']}: VP {r['vol_pace_pct']:.1f}% | Fuel {r['range_fuel_pct']:.1f}% | Ent {r['entry_px']:.2f}"
+                )
+    else:
+        lines = [
+            f"09:38 VolPace + Range Fuel [{snap_label}]",
+            f"Scanned {total_scanned} NSE F&O | Qualified: 0 — STAND ASIDE TODAY",
+        ]
+
+    payload = json.dumps({"chat_id": chat_id, "text": "\n".join(lines)}).encode("utf-8")
+    url = f"https://api.telegram.org/bot{bot_tok}/sendMessage"
+    try:
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if 200 <= resp.status < 300:
+                print(f"[VolPace Telegram] Sent alert to chat {chat_id}", flush=True)
+                return True
+    except Exception as e:
+        print(f"[VolPace Telegram] [warn] Failed to send ({e})", flush=True)
+    return False
+
+
+def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True) -> bool:
+    if (not always_send) and (not ranked):
+        print("[VolPace Email] Skipped: 0 qualifiers.", flush=True)
+        return False
+
+    sender = (os.environ.get(ENV_SENDER_EMAIL) or "").strip()
+    pwd = (os.environ.get(ENV_SENDER_PASSWORD) or "").strip()
+    rcpt_raw = (os.environ.get(ENV_RECIPIENT_EMAIL) or "").strip()
+    if not (sender and pwd and rcpt_raw):
+        print("[VolPace Email] SMTP env vars not set; saved HTML report locally.", flush=True)
+        return False
+
+    rcpts = [x.strip() for x in re.split(r"[,;]+", rcpt_raw) if x.strip()]
+    if ranked:
+        top1 = ranked[0]
+        subj = (
+            f"[09:38 VolPace+Fuel] #1 {top1['symbol']} "
+            f"(VP {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | Ent {top1['entry_px']:.2f}) "
+            f"| {len(ranked)} Qualifiers [{snap_label}]"
+        )
+    else:
+        subj = f"[09:38 VolPace+Fuel] 0 Qualifiers — Stand Aside [{snap_label}]"
+
+    lines = [
+        f"09:38 AM VolPace + Range Fuel Exclusive Scanner | {snap_label}",
+        f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)}",
+        f"Rules: |Gap| <= {VOLPACE_MAX_ABS_GAP_PCT:.2f}%, Close@09:35 > Open & Close@09:38 > Open, RangeFuelLeft% > {VOLPACE_MIN_RANGE_FUEL_PCT:.0f}%",
+        "",
+    ]
+    if ranked:
+        top1 = ranked[0]
+        lines.append(
+            f"#1 PRIMARY PICK: {top1['symbol']} [{top1['sector']}] | VolPace {top1['vol_pace_pct']:.1f}% | "
+            f"Fuel {top1['range_fuel_pct']:.1f}% | Entry @09:38 {top1['entry_px']:.2f} | "
+            f"Gap {top1['gap_pct']:+.2f}% | Mv35 {top1['mv35_pct']:+.2f}% | Mv38 {top1['mv38_pct']:+.2f}%"
+        )
+        lines.append("")
+        for r in ranked[:15]:
+            lines.append(
+                f"  #{r['rank']} {r['symbol']:<12} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
+                f"Gap {r['gap_pct']:+5.2f}% | Mv35 {r['mv35_pct']:+5.2f}% | Mv38 {r['mv38_pct']:+5.2f}% | Ent {r['entry_px']:.2f}"
+            )
+    else:
+        lines.append("STAND ASIDE TODAY — 0 qualifying stocks matched at 09:38 IST.")
+
+    msg = EmailMessage()
+    msg["Subject"] = subj
+    msg["From"] = sender
+    msg["To"] = ", ".join(rcpts)
+    msg.set_content("\n".join(lines))
+    msg.add_alternative(html_doc, subtype="html")
+    msg.add_attachment(
+        html_doc.encode("utf-8"),
+        maintype="text",
+        subtype="html",
+        filename="System7_v3_VolPace_RangeFuel.html",
+    )
+
+    host = (os.environ.get(ENV_SMTP_SERVER) or DEFAULT_SMTP_SERVER).strip()
+    port = int(os.environ.get(ENV_SMTP_PORT) or DEFAULT_SMTP_PORT)
+    for try_port, use_ssl in ((port, port == SMTP_SSL_PORT), (SMTP_SSL_PORT, True)):
+        try:
+            if use_ssl:
+                with smtplib.SMTP_SSL(host, try_port, timeout=20) as srv:
+                    srv.login(sender, pwd)
+                    srv.send_message(msg)
+            else:
+                with smtplib.SMTP(host, try_port, timeout=20) as srv:
+                    srv.starttls()
+                    srv.login(sender, pwd)
+                    srv.send_message(msg)
+            print(f"[VolPace Email] Sent alert email to {', '.join(rcpts)} via {host}:{try_port}", flush=True)
+            return True
+        except Exception as e:
+            print(f"[VolPace Email] [warn] SMTP {host}:{try_port} failed ({e})", flush=True)
+    return False
+
+
+def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
+    """
+    Exclusive 09:38 AM VolPace + Range Fuel F&O Stock runner:
+      1) Starts at 09:38:06 IST on live sessions (pre-warming daily V20/ADR20 while waiting before 09:38).
+      2) Guards against weekends & NSE holidays (0 NIFTY intraday bars after 09:22 IST).
+      3) Scans all active NSE F&O stocks (218) at exact 09:38 causal cutoff (09:15..09:37 completed 1m bars).
+      4) Prints console table, saves HTML report, and sends result via Email + Telegram (if configured).
+      5) Exits cleanly without running ANY other System 7 logics.
+    """
+    now_ist = datetime.now(IST)
+    raw_date_arg = str(getattr(args, "date", "") or "").strip()
+    target_d = datetime.strptime(raw_date_arg, "%Y-%m-%d").date() if raw_date_arg else now_ist.date()
+    target_date_str = target_d.strftime("%Y-%m-%d")
+    is_live_today = (target_d == now_ist.date())
+    raw_time_arg = str(getattr(args, "time", "") or "").strip()
+    cache_dir = str(getattr(args, "cache_dir", DEFAULT_CACHE_DIR) or DEFAULT_CACHE_DIR)
+    use_cache = not bool(getattr(args, "no_cache", False))
+    allow_early = bool(getattr(args, "allow_before_10", False))
+
+    if raw_time_arg:
+        _t_norm = re.sub(r"[^0-9:]", ":", raw_time_arg)
+        _t_parts = [p for p in _t_norm.split(":") if p]
+        hh = int(_t_parts[0])
+        mm = int(_t_parts[1]) if len(_t_parts) > 1 else 0
+        eval_cutoff_bar_min = max(SESSION_OPEN_MIN, (hh * 60 + mm) - 1)
+        snap_label = f"{target_date_str} {hh:02d}:{mm:02d} IST"
+    else:
+        eval_cutoff_bar_min = VOLPACE_C38_MAX_BAR_MIN
+        snap_label = f"{target_date_str} 09:38 IST"
+
+    if is_live_today and (not raw_date_arg) and (not raw_time_arg) and (not allow_early) and now_ist.weekday() >= 5:
+        print(f"[VolPace 09:38] Weekend ({target_date_str}). Exiting cleanly.", flush=True)
+        return [], []
+
+    # Pre-load / warm daily baseline if token + cache are available (no-op if no token; falls back cleanly to public daily bars)
+    baseline = preloaded_baseline
+    if baseline is None and use_cache and is_live_today:
+        prune_stale_cache_files(cache_dir, target_date_str)
+        baseline = load_daily_baseline(cache_dir, target_date_str)
+        if baseline is None and get_upstox_token():
+            baseline = build_daily_baseline(
+                target_d, workers=args.workers, max_stocks=args.max_stocks,
+                cache_dir=cache_dir, save_to_disk=(args.max_stocks == 0),
+            )
+
+    # Wait until 09:38:06 IST when invoked before 09:38 during a live weekday session
+    if is_live_today and (not raw_date_arg) and (not raw_time_arg) and (not allow_early):
+        holiday_zero_checks = 0
+        while True:
+            now_ist = datetime.now(IST)
+            cur_sec_day = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
+            target_sec_day = VOLPACE_START_MIN * 60 + VOLPACE_START_BUFFER_SEC
+            if cur_sec_day >= target_sec_day:
+                break
+            cur_min = now_ist.hour * 60 + now_ist.minute
+            if cur_min >= SESSION_OPEN_MIN + 7:
+                nifty_chk = fetch_upstox_intraday_candles(
+                    FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=target_d, allow_public=True,
+                )
+                if not nifty_chk:
+                    holiday_zero_checks += 1
+                    if holiday_zero_checks >= 2:
+                        print(
+                            f"[VolPace 09:38] NSE market holiday detected on {target_date_str} "
+                            f"(0 NIFTY intraday candles after 09:22 IST). Exiting cleanly.",
+                            flush=True,
+                        )
+                        return [], []
+                else:
+                    holiday_zero_checks = 0
+            rem = target_sec_day - cur_sec_day
+            print(
+                f"[VolPace 09:38] Waiting for {VOLPACE_START_TIME}:0{VOLPACE_START_BUFFER_SEC} IST ({rem}s remaining)...",
+                flush=True,
+            )
+            time.sleep(min(rem, 30))
+
+        # Final holiday guard once past 09:38:06 IST
+        nifty_chk = fetch_upstox_intraday_candles(
+            FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=target_d, allow_public=True,
+        )
+        if not nifty_chk:
+            time.sleep(8)
+            nifty_chk = fetch_upstox_intraday_candles(
+                FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=target_d, allow_public=True,
+            )
+        if not nifty_chk:
+            print(
+                f"[VolPace 09:38] Market closed / holiday on {target_date_str} (0 NIFTY intraday candles). Exiting cleanly.",
+                flush=True,
+            )
+            return [], []
+        snap_label = f"{target_date_str} 09:38 IST (live {datetime.now(IST):%H:%M:%S})"
+
+    if isinstance(baseline, dict) and isinstance(baseline.get("universe"), dict):
+        univ = baseline["universe"]
+    else:
+        univ = load_nse_universe(ref_date=target_d)
+
+    targets = list(univ.get("stocks") or [])
+    if int(getattr(args, "max_stocks", 0) or 0) > 0:
+        targets = targets[:int(args.max_stocks)]
+
+    baseline_symbols = (baseline.get("symbols") if isinstance(baseline, dict) else None) or {}
+    t0 = time.time()
+    print(
+        f"[VolPace 09:38] Fetching 20d prior daily baseline + today 1m bars for {len(targets)} NSE F&O stocks ({snap_label})...",
+        flush=True,
+    )
+
+    fetch_cutoff_dt = None
+    if raw_time_arg:
+        _t_norm = re.sub(r"[^0-9:]", ":", raw_time_arg)
+        _t_parts = [p for p in _t_norm.split(":") if p]
+        hh = int(_t_parts[0])
+        mm = int(_t_parts[1]) if len(_t_parts) > 1 else 0
+        fetch_cutoff_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm)
+
+    all_rows = []
+    workers = max(4, min(int(getattr(args, "workers", DEFAULT_WORKERS) or VOLPACE_CANDLE_FETCH_WORKERS), 20, max(1, len(targets))))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [
+            ex.submit(_fetch_volpace_stock_data, t, target_d, baseline_symbols, fetch_cutoff_dt)
+            for t in targets
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                res = fut.result()
+                if not res:
+                    continue
+                sym, b1m, pstats, tmeta = res
+                ev = evaluate_volpace_range_fuel_stock(
+                    sym,
+                    b1m,
+                    target_date_str,
+                    pstats,
+                    target_meta=tmeta,
+                    cutoff_bar_min=eval_cutoff_bar_min,
+                    c35_bar_min=min(eval_cutoff_bar_min, VOLPACE_C35_MAX_BAR_MIN),
+                )
+                if ev:
+                    all_rows.append(ev)
+            except Exception:
+                continue
+
+    ranked, all_rows = rank_volpace_range_fuel_candidates(all_rows)
+    print(
+        f"[VolPace 09:38] Evaluated {len(all_rows)}/{len(targets)} F&O stocks in {time.time() - t0:.1f}s -> {len(ranked)} qualifier(s).",
+        flush=True,
+    )
+    print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows)
+
+    html_doc = build_volpace_range_fuel_html(ranked, len(all_rows), snap_label)
+    if getattr(args, "save_html", True):
+        out_path = getattr(args, "html_out", "") or "System7_v3_VolPace_RangeFuel.html"
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(html_doc)
+        print(f"[VolPace 09:38] HTML report saved -> {out_path}", flush=True)
+
+    if getattr(args, "send_email", True):
+        dedup_emails = bool(getattr(args, "dedup_emails", False))
+        always_send = True if (getattr(args, "email_always_send", False) or USE_VOLPACE_RANGE_FUEL_ONLY) else False
+        sig = {f"VOLPACE0938|{target_date_str}|{ranked[0]['symbol']}" if ranked else f"VOLPACE0938|{target_date_str}|NONE"}
+        should_send = True
+        if dedup_emails and (not getattr(args, "email_always_send", False)) and use_cache and is_live_today:
+            seen_sigs = load_alerted_signals(cache_dir, target_date_str)
+            if sig.issubset(seen_sigs):
+                should_send = False
+                print("[VolPace Email | Dedup] Already sent today's 09:38 alert.", flush=True)
+        if should_send:
+            sent_email = send_volpace_email(ranked, len(all_rows), snap_label, html_doc, always_send=always_send)
+            sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label)
+            if (sent_email or sent_tg) and use_cache and is_live_today:
+                merged = (load_alerted_signals(cache_dir, target_date_str) | sig)
+                save_alerted_signals(cache_dir, target_date_str, merged)
+        else:
+            send_volpace_telegram(ranked, len(all_rows), snap_label)
+
+    return ranked, all_rows
+
+
+def run_volpace_range_fuel_backtest(args):
+    """
+    Causal multi-day backtest exclusively for the 09:38 AM VolPace + Range Fuel strategy
+    across all NSE F&O stocks (Rank #1 pick per day, entry @09:38 close -> exit @15:15 close).
+    """
+    now_d = datetime.now(IST).date()
+    to_d = datetime.strptime(args.to_date, "%Y-%m-%d").date() if getattr(args, "to_date", "") else now_d
+    from_d = (
+        datetime.strptime(args.from_date, "%Y-%m-%d").date()
+        if getattr(args, "from_date", "")
+        else (to_d - timedelta(days=max(1, int(getattr(args, "days", 10) or 10))))
+    )
+    daily_from = from_d - timedelta(days=55)
+
+    univ = load_nse_universe(ref_date=to_d)
+    targets = list(univ.get("stocks") or [])
+    if int(getattr(args, "max_stocks", 0) or 0) > 0:
+        targets = targets[:int(args.max_stocks)]
+
+    print(
+        f"[VolPace 09:38 BT] Loading daily + 1m history for {len(targets)} NSE F&O stocks ({from_d}..{to_d})...",
+        flush=True,
+    )
+
+    def _fetch_hist(t):
+        sym = str(t.get("symbol") or "").strip().upper()
+        ikey = str(t.get("instrument_key") or "").strip()
+        if not sym or not ikey:
+            return None
+        bd = fetch_upstox_candles(ikey, "day", daily_from, to_d, include_intraday=False, allow_public=True)
+        b1m = fetch_upstox_candles(ikey, "1minute", from_d, to_d, include_intraday=False, allow_public=True)
+        if not bd or not b1m:
+            return None
+        return sym, bd, b1m, t
+
+    bundles = {}
+    workers = max(4, min(int(getattr(args, "workers", DEFAULT_WORKERS) or 12), 16, max(1, len(targets))))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(_fetch_hist, targets):
+            if res:
+                bundles[res[0]] = res
+
+    f_str, t_str = from_d.strftime("%Y-%m-%d"), to_d.strftime("%Y-%m-%d")
+    sessions = sorted({
+        b["sess"]
+        for (_, _, b1m, _) in bundles.values()
+        for b in b1m
+        if f_str <= b["sess"] <= t_str
+    })
+
+    trades = []
+    for sess in sessions:
+        day_rows = []
+        for sym, (_, bd, b1m, tmeta) in bundles.items():
+            pstats = compute_volpace_prior_stats(bd, sess, lookback_days=VOLPACE_LOOKBACK_DAYS)
+            if not pstats:
+                continue
+            ev = evaluate_volpace_range_fuel_stock(sym, b1m, sess, pstats, target_meta=tmeta)
+            if ev:
+                day_rows.append(ev)
+        ranked, _ = rank_volpace_range_fuel_candidates(day_rows)
+        if ranked:
+            pick = ranked[0]
+            trades.append(pick)
+
+    wins = sum(1 for t in trades if float(t["eod_ret_pct"]) > 0.0)
+    rets = [float(t["eod_ret_pct"]) for t in trades]
+    tot_ret = sum(rets)
+    pos_sum = sum(r for r in rets if r > 0.0)
+    neg_sum = abs(sum(r for r in rets if r < 0.0))
+    pf = (pos_sum / neg_sum) if neg_sum > 0.0 else (99.0 if pos_sum > 0 else 0.0)
+    wr = (wins / len(trades) * 100.0) if trades else 0.0
+    avg_r = (tot_ret / len(trades)) if trades else 0.0
+    eq = 0.0
+    pk = 0.0
+    max_dd = 0.0
+    for r in rets:
+        eq += r
+        if eq > pk:
+            pk = eq
+        if (eq - pk) < max_dd:
+            max_dd = eq - pk
+
+    lines = [
+        f"VolPace + Range Fuel 09:38 Backtest ({f_str}..{t_str})",
+        f"Sessions: {len(sessions)} | Active Days: {len(trades)} ({(len(trades)/len(sessions)*100 if sessions else 0):.1f}%)",
+        f"Win Rate: {wr:.1f}% ({wins}/{len(trades)}) | Avg Trade: {avg_r:+.2f}% | Total Return: {tot_ret:+.2f}% | PF: {pf:.2f} | Max DD: {max_dd:.2f}%",
+        "",
+    ]
+    for t in trades:
+        lines.append(
+            f"  {t['sess']} | #1 {t['symbol']:<12} | VP {t['vol_pace_pct']:5.1f}% | Fuel {t['range_fuel_pct']:5.1f}% | "
+            f"Gap {t['gap_pct']:+5.2f}% | Ent {t['entry_px']:8.2f} -> EOD {t['eod_px']:8.2f} ({t['eod_ret_pct']:+6.2f}%)"
+        )
+    bt_text = "\n".join(lines)
+    print("\n" + bt_text + "\n", flush=True)
+
+    html_doc = build_volpace_range_fuel_html(
+        trades[-1:] if trades else [],
+        len(bundles),
+        f"BT {f_str}..{t_str}",
+        backtest_summary={"text": bt_text},
+    )
+    if getattr(args, "save_html", True):
+        out_path = getattr(args, "html_out", "") or "System7_v3_BT_VolPace_RangeFuel.html"
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(html_doc)
+        print(f"[VolPace 09:38 BT] HTML report saved -> {out_path}", flush=True)
+    return trades
+
+
 def main():
     p = argparse.ArgumentParser(
         description="System 7 v3 — 10-Pillar × 5-Solution (50-Point) Global Intraday Institutional Engine"
@@ -9887,6 +10816,17 @@ def main():
             target_d, workers=args.workers, max_stocks=args.max_stocks,
             cache_dir=args.cache_dir, save_to_disk=(args.max_stocks == 0),
         )
+        return
+
+    if USE_VOLPACE_RANGE_FUEL_ONLY:
+        print(
+            "[System 7 v3] USE_VOLPACE_RANGE_FUEL_ONLY=True -> Running ONLY 09:38 AM VolPace + Range Fuel F&O Stock Logic (all other logics skipped).",
+            flush=True,
+        )
+        if args.backtest or args.compare_models:
+            run_volpace_range_fuel_backtest(args)
+        else:
+            run_volpace_range_fuel_scan(args)
         return
 
     if args.backtest or args.compare_models:
