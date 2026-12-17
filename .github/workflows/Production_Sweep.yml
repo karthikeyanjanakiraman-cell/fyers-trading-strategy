@@ -3,55 +3,70 @@ name: System3
 on:
   workflow_dispatch:
     inputs:
+      use_volpace_only:
+        description: 'VolPace + Range Fuel Only (auto = System5.py global USE_VOLPACE_RANGE_FUEL_ONLY)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
       run_type:
-        description: 'Execution Mode (AUTO = Morning Watch before watch_until, Fast Scan after)'
+        description: 'Execution Mode (AUTO = Wait for Run Time if Live before cutoff; Snapshot if Date set)'
         required: true
         default: 'AUTO'
         type: choice
         options:
           - AUTO
-          - MORNING_WATCH
+          - LIVE_WAIT_UNTIL_TIME
           - SINGLE_FAST_SCAN
+          - BACKTEST
           - BUILD_BASELINE_ONLY
+      run_date:
+        description: 'Date to Run (YYYY-MM-DD — empty = Today IST; or Backtest End Date)'
+        required: false
+        default: ''
+        type: string
+      run_time:
+        description: 'Time to Run / Cutoff (HH:MM IST — default 09:38)'
+        required: false
+        default: '09:38'
+        type: string
+      volpace_max_gap_pct:
+        description: 'VolPace Gate 1: Max |Gap%| Limit (default 0.35)'
+        required: false
+        default: '0.35'
+        type: string
+      volpace_min_fuel_pct:
+        description: 'VolPace Gate 2: Min Range Fuel % Left (default 0.0)'
+        required: false
+        default: '0.0'
+        type: string
+      volpace_lookback_days:
+        description: 'VolPace Prior Lookback Days for V20 & ADR20 (default 20)'
+        required: false
+        default: '20'
+        type: string
+      backtest_days:
+        description: 'Backtest Lookback Days (used when run_type = BACKTEST)'
+        required: false
+        default: '10'
+        type: string
       trading_mode:
-        description: 'Trading Universe'
-        required: true
-        default: 'BOTH (STOCK_FNO & INDEX_OPTIONS)'
+        description: 'Legacy Trading Universe (used ONLY when use_volpace_only = false)'
+        required: false
+        default: 'STOCK_FNO'
         type: choice
         options:
-          - 'BOTH (STOCK_FNO & INDEX_OPTIONS)'
           - STOCK_FNO
+          - 'BOTH (STOCK_FNO & INDEX_OPTIONS)'
           - INDEX_OPTIONS
           - CASH_EQUITY
       watch_until:
-        description: 'Morning Watch Stop Time (HH:MM IST — AUTO switches to Fast Scan at/after this time)'
+        description: 'Legacy Watch Stop HH:MM IST (used ONLY when use_volpace_only = false)'
         required: false
         default: '11:00'
-        type: string
-      poll_interval:
-        description: 'Base Watch Poll Interval in Seconds after fast window (300 = 5m candle-aligned)'
-        required: false
-        default: '300'
-        type: string
-      fast_poll_interval:
-        description: 'Fast Morning Poll Interval in Seconds until watch_until / 11:00 IST (60 = 1m aligned, 0 = disabled)'
-        required: false
-        default: '60'
-        type: string
-      backtest_date:
-        description: 'Optional Snapshot Date (YYYY-MM-DD)'
-        required: false
-        default: ''
-        type: string
-      backtest_time:
-        description: 'Optional Snapshot Time (HH:MM) - Defaults to Live / 15:30'
-        required: false
-        default: ''
-        type: string
-      track_symbol:
-        description: 'Optional Tracking Symbol (Manual Fallback)'
-        required: false
-        default: ''
         type: string
 
 permissions:
@@ -152,7 +167,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .system7_cache
-          key: system7-cache-${{ steps.ist.outputs.date }}-v1
+          key: system7-cache-${{ steps.ist.outputs.date }}-v2
 
       - name: Restore / Save Today's Alert Dedup State (Auto-Deleted Next Day)
         uses: actions/cache@v4
@@ -167,7 +182,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests
 
-      - name: Execute System 7 v3 Engine
+      - name: Execute 09:38 VolPace + Range Fuel / System 7 Engine
         env:
           FYERS_CLIENT_ID: ${{ secrets.CLIENT_ID }}
           FYERS_ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
@@ -176,18 +191,22 @@ jobs:
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           SECRET_TRACK: ${{ secrets.TRACK_SYMBOL }}
           IST_DATE: ${{ steps.ist.outputs.date }}
           IST_HHMM: ${{ steps.ist.outputs.hhmm }}
+          INPUT_USE_VOLPACE_ONLY: ${{ github.event.inputs.use_volpace_only || inputs.use_volpace_only }}
           INPUT_RUN_TYPE: ${{ github.event.inputs.run_type || inputs.run_type }}
+          PARAM_RUN_DATE: ${{ github.event.inputs.run_date || inputs.run_date }}
+          PARAM_RUN_TIME: ${{ github.event.inputs.run_time || inputs.run_time }}
+          PARAM_VP_GAP: ${{ github.event.inputs.volpace_max_gap_pct || inputs.volpace_max_gap_pct }}
+          PARAM_VP_FUEL: ${{ github.event.inputs.volpace_min_fuel_pct || inputs.volpace_min_fuel_pct }}
+          PARAM_VP_LOOKBACK: ${{ github.event.inputs.volpace_lookback_days || inputs.volpace_lookback_days }}
+          PARAM_BT_DAYS: ${{ github.event.inputs.backtest_days || inputs.backtest_days }}
           INPUT_MODE: ${{ github.event.inputs.trading_mode || inputs.trading_mode }}
           INPUT_WATCH_UNTIL: ${{ github.event.inputs.watch_until || inputs.watch_until }}
-          INPUT_POLL_INTERVAL: ${{ github.event.inputs.poll_interval || inputs.poll_interval }}
-          INPUT_FAST_POLL_INTERVAL: ${{ github.event.inputs.fast_poll_interval || inputs.fast_poll_interval }}
-          PARAM_BACKTEST_DATE: ${{ github.event.inputs.backtest_date || inputs.backtest_date }}
-          PARAM_BACKTEST_TIME: ${{ github.event.inputs.backtest_time || inputs.backtest_time }}
-          PARAM_TRACK: ${{ github.event.inputs.track_symbol || inputs.track_symbol }}
         run: |
           set -euo pipefail
 
@@ -208,83 +227,139 @@ jobs:
           fi
           echo "Using engine script: $ENGINE_SCRIPT"
 
+          # Resolve VolPace Exclusive Mode from workflow input or System5.py default global variable
+          RAW_VP_TOGGLE=$(echo "${INPUT_USE_VOLPACE_ONLY:-auto}" | xargs | tr '[:upper:]' '[:lower:]')
+          VOLPACE_ONLY_ACTIVE="false"
+          VP_FLAG_VAL=""
+          if [ "$RAW_VP_TOGGLE" = "true" ]; then
+            VOLPACE_ONLY_ACTIVE="true"
+            VP_FLAG_VAL="--volpace-only"
+          elif [ "$RAW_VP_TOGGLE" = "false" ]; then
+            VOLPACE_ONLY_ACTIVE="false"
+            VP_FLAG_VAL="--no-volpace-only"
+          else
+            if grep -Eq '^[[:space:]]*USE_VOLPACE_RANGE_FUEL_ONLY[[:space:]]*=[[:space:]]*True' "$ENGINE_SCRIPT"; then
+              VOLPACE_ONLY_ACTIVE="true"
+            fi
+          fi
+          echo "Exclusive VolPace + Range Fuel Mode: $VOLPACE_ONLY_ACTIVE (toggle=$RAW_VP_TOGGLE)"
+
           RAW_RUN_TYPE="${INPUT_RUN_TYPE:-AUTO}"
-          if [ -z "$INPUT_MODE" ] || [ "$INPUT_MODE" = "BOTH (STOCK_FNO & INDEX_OPTIONS)" ]; then
+          if [ -z "${INPUT_MODE:-}" ] || [ "$INPUT_MODE" = "BOTH (STOCK_FNO & INDEX_OPTIONS)" ]; then
             CLI_MODE="BOTH"
           else
             CLI_MODE="$INPUT_MODE"
           fi
-          # Trim whitespace and normalize HH.MM -> HH:MM on snapshot date/time inputs
-          PARAM_BACKTEST_DATE=$(echo "${PARAM_BACKTEST_DATE:-}" | xargs)
-          PARAM_BACKTEST_TIME=$(echo "${PARAM_BACKTEST_TIME:-}" | xargs | tr '.' ':')
+
+          # Trim whitespace and normalize date/time inputs
+          RUN_DATE=$(echo "${PARAM_RUN_DATE:-}" | xargs | tr './' '-')
+          RUN_TIME=$(echo "${PARAM_RUN_TIME:-09:38}" | xargs | tr '.' ':')
+          [ -n "$RUN_TIME" ] || RUN_TIME="09:38"
+          VP_GAP=$(echo "${PARAM_VP_GAP:-0.35}" | xargs)
+          VP_FUEL=$(echo "${PARAM_VP_FUEL:-0.0}" | xargs)
+          VP_LOOKBACK=$(echo "${PARAM_VP_LOOKBACK:-20}" | xargs)
+          BT_DAYS=$(echo "${PARAM_BT_DAYS:-10}" | xargs)
           WATCH_UNTIL=$(echo "${INPUT_WATCH_UNTIL:-11:00}" | xargs | tr '.' ':')
-          POLL_IV=$(echo "${INPUT_POLL_INTERVAL:-300}" | xargs)
-          FAST_POLL_IV=$(echo "${INPUT_FAST_POLL_INTERVAL:-60}" | xargs)
           WATCH_UNTIL_NUM=$(echo "$WATCH_UNTIL" | tr -d ':')
 
-          # AUTO mode:
-          #   - Job 1 (09:30 AM, before watch_until) -> MORNING_WATCH (builds baseline cache + watches until 11:00 IST)
-          #   - Job 2 (at/after 11:00 AM, or any snapshot date/time) -> SINGLE_FAST_SCAN (reuses today's cache in ~15-25s)
-          USE_DEDUP="false"
-          if [ "$RAW_RUN_TYPE" = "AUTO" ]; then
-            if [ -n "$PARAM_BACKTEST_DATE" ] || [ -n "$PARAM_BACKTEST_TIME" ]; then
-              RUN_TYPE="SINGLE_FAST_SCAN"
-            elif [ $((10#$IST_HHMM)) -lt $((10#$WATCH_UNTIL_NUM)) ]; then
-              RUN_TYPE="MORNING_WATCH"
-              USE_DEDUP="true"
-            else
-              RUN_TYPE="SINGLE_FAST_SCAN"
-              USE_DEDUP="true"
-            fi
-          else
-            RUN_TYPE="$RAW_RUN_TYPE"
-            if [ "$RUN_TYPE" = "MORNING_WATCH" ]; then
-              USE_DEDUP="true"
-            fi
-          fi
-          echo "Inputs -> run_type=$RAW_RUN_TYPE | mode=$CLI_MODE | backtest_date='${PARAM_BACKTEST_DATE}' | backtest_time='${PARAM_BACKTEST_TIME}' | watch_until='$WATCH_UNTIL'"
-          echo "Resolved Run Type: $RUN_TYPE (IST: $IST_HHMM | Dedup: $USE_DEDUP)"
+          # Common CLI arguments
+          EXTRA_ARGS=("--cache-dir" ".system7_cache" "--workers" "16" "--no-prompt")
 
-          # Common CLI arguments (NO --email-always-send: emails ONLY when qualifying stocks or index setups exist)
-          EXTRA_ARGS=("--cache-dir" ".system7_cache" "--workers" "16")
-
-          if [ -n "$PARAM_BACKTEST_DATE" ]; then
-            EXTRA_ARGS+=("--date" "$PARAM_BACKTEST_DATE")
+          if [ -n "$RUN_DATE" ]; then
+            EXTRA_ARGS+=("--date" "$RUN_DATE")
           fi
 
-          if [ -n "$PARAM_BACKTEST_TIME" ]; then
-            EXTRA_ARGS+=("--time" "$PARAM_BACKTEST_TIME")
+          if [ -n "$RUN_TIME" ]; then
+            EXTRA_ARGS+=("--time" "$RUN_TIME")
           fi
 
-          if [ -n "$SECRET_TRACK" ]; then
+          if [ -n "${SECRET_TRACK:-}" ]; then
             EXTRA_ARGS+=("--track" "$SECRET_TRACK")
-          elif [ -n "$PARAM_TRACK" ]; then
-            EXTRA_ARGS+=("--track" "$PARAM_TRACK")
           fi
 
-          if [ "$RUN_TYPE" = "BUILD_BASELINE_ONLY" ]; then
+          if [ "$RAW_RUN_TYPE" = "BUILD_BASELINE_ONLY" ]; then
             echo "=============================================="
             echo "Building Today's Ephemeral Pre-Market Baseline"
             echo "=============================================="
             python -u "$ENGINE_SCRIPT" --build-baseline-only --cache-dir .system7_cache --workers 16
-          elif [ "$RUN_TYPE" = "MORNING_WATCH" ]; then
+          elif [ "$VOLPACE_ONLY_ACTIVE" = "true" ]; then
             echo "=============================================="
-            echo "Starting Morning Watch ($CLI_MODE | until $WATCH_UNTIL IST | fast ${FAST_POLL_IV}s till $WATCH_UNTIL -> ${POLL_IV}s)"
+            echo "VolPace + Range Fuel Exclusive Mode"
+            echo "Params -> run_type=$RAW_RUN_TYPE | date='${RUN_DATE:-TODAY}' | time='$RUN_TIME' | max_gap=${VP_GAP}% | min_fuel=${VP_FUEL}% | lookback=${VP_LOOKBACK}d"
             echo "=============================================="
-            python -u "$ENGINE_SCRIPT" --mode "$CLI_MODE" --watch --poll-interval "$POLL_IV" --fast-poll-interval "$FAST_POLL_IV" --fast-poll-until "$WATCH_UNTIL" --watch-until "$WATCH_UNTIL" --dedup-emails "${EXTRA_ARGS[@]}"
+            CMD_ARGS=("-u" "$ENGINE_SCRIPT")
+            if [ -n "$VP_FLAG_VAL" ]; then
+              CMD_ARGS+=("$VP_FLAG_VAL")
+            fi
+            CMD_ARGS+=(
+              "--mode" "STOCK_FNO"
+              "--volpace-max-gap" "$VP_GAP"
+              "--volpace-min-fuel" "$VP_FUEL"
+              "--volpace-lookback" "$VP_LOOKBACK"
+              "--email-always-send"
+            )
+            if [ "$RAW_RUN_TYPE" = "BACKTEST" ]; then
+              CMD_ARGS+=("--backtest" "--days" "$BT_DAYS")
+            elif [ "$RAW_RUN_TYPE" = "SINGLE_FAST_SCAN" ]; then
+              CMD_ARGS+=("--allow-before-10")
+            else
+              CMD_ARGS+=("--wait-for-time")
+            fi
+            CMD_ARGS+=("${EXTRA_ARGS[@]}")
+            python "${CMD_ARGS[@]}"
           else
-            echo "=============================================="
-            echo "Starting Fast Single Scan ($CLI_MODE | Cache Reuse | Signal-Only Email)"
-            echo "=============================================="
-            CMD_ARGS=("-u" "$ENGINE_SCRIPT" "--mode" "$CLI_MODE" "--allow-before-10")
-            if [ "$USE_DEDUP" = "true" ]; then
-              CMD_ARGS+=("--dedup-emails")
+            # Legacy System 7 Multi-Strategy Dispatch (when USE_VOLPACE_RANGE_FUEL_ONLY=False)
+            USE_DEDUP="false"
+            if [ "$RAW_RUN_TYPE" = "AUTO" ]; then
+              if [ -n "$RUN_DATE" ]; then
+                RUN_TYPE="SINGLE_FAST_SCAN"
+              elif [ $((10#$IST_HHMM)) -lt $((10#$WATCH_UNTIL_NUM)) ]; then
+                RUN_TYPE="MORNING_WATCH"
+                USE_DEDUP="true"
+              else
+                RUN_TYPE="SINGLE_FAST_SCAN"
+                USE_DEDUP="true"
+              fi
+            else
+              RUN_TYPE="$RAW_RUN_TYPE"
+              if [ "$RUN_TYPE" = "MORNING_WATCH" ] || [ "$RUN_TYPE" = "LIVE_WAIT_UNTIL_TIME" ]; then
+                USE_DEDUP="true"
+              fi
+            fi
+            echo "Legacy Inputs -> run_type=$RUN_TYPE | mode=$CLI_MODE | date='${RUN_DATE}' | time='${RUN_TIME}' | watch_until='$WATCH_UNTIL'"
+
+            CMD_ARGS=("-u" "$ENGINE_SCRIPT")
+            if [ -n "$VP_FLAG_VAL" ]; then
+              CMD_ARGS+=("$VP_FLAG_VAL")
+            fi
+            CMD_ARGS+=("--mode" "$CLI_MODE")
+            if [ "$RUN_TYPE" = "BACKTEST" ]; then
+              CMD_ARGS+=("--backtest" "--days" "$BT_DAYS")
+            elif [ "$RUN_TYPE" = "MORNING_WATCH" ] || [ "$RUN_TYPE" = "LIVE_WAIT_UNTIL_TIME" ]; then
+              CMD_ARGS+=("--watch" "--watch-until" "$WATCH_UNTIL" "--dedup-emails")
+            else
+              CMD_ARGS+=("--allow-before-10")
+              if [ "$USE_DEDUP" = "true" ]; then
+                CMD_ARGS+=("--dedup-emails")
+              fi
             fi
             CMD_ARGS+=("${EXTRA_ARGS[@]}")
             python "${CMD_ARGS[@]}"
           fi
 
-          # Persist updated same-day alerted-signals state for subsequent post-11:00 fast scans
+          # Persist updated same-day alerted-signals state for subsequent scans
           if [ -f ".system7_cache/$ALERT_FILE" ]; then
             cp -f ".system7_cache/$ALERT_FILE" ".system7_alerted/$ALERT_FILE"
           fi
+
+      - name: Upload HTML Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: system3-report-${{ steps.ist.outputs.date }}-${{ github.run_number }}
+          path: |
+            System7_v3_*.html
+          if-no-files-found: ignore
+          retention-days: 7
+
+
