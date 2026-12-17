@@ -9962,7 +9962,7 @@ def evaluate_volpace_range_fuel_stock(
     if not gate_c38_ok:
         fail_reasons.append("Mv@38<=0")
     if not gate2_ok:
-        fail_reasons.append(f"Fuel {range_fuel_rem_pct:.1f}%<=0%")
+        fail_reasons.append(f"Fuel {range_fuel_rem_pct:.1f}%<={float(min_range_fuel_pct):.1f}%")
 
     return {
         "symbol": symbol,
@@ -10037,10 +10037,11 @@ def _fetch_volpace_stock_data(
     target_d: date,
     baseline_symbols: dict = None,
     cutoff_dt=None,
+    lookback_days: int = VOLPACE_LOOKBACK_DAYS,
 ):
     """
-    Fetch prior 20-day V20/ADR20 stats + target day's 1m candles for a single NSE F&O stock.
-    Reuses pre-market baseline daily_ctx when v20 & adr20_pct are present; otherwise fetches daily bars directly.
+    Fetch prior N-day V20/ADR20 stats + target day's 1m candles for a single NSE F&O stock.
+    Reuses pre-market baseline daily_ctx when v20 & adr20_pct match lookback_days; otherwise fetches daily bars directly.
     Works seamlessly both with UPSTOX_ACCESS_TOKEN and on public Upstox v2 candle endpoints.
     """
     sym = str(target.get("symbol") or "").strip().upper()
@@ -10048,10 +10049,11 @@ def _fetch_volpace_stock_data(
     if not sym or not ikey:
         return None
     target_sess = target_d.strftime("%Y-%m-%d")
+    eff_lb = max(1, int(lookback_days or VOLPACE_LOOKBACK_DAYS))
     prior_stats = None
 
     base_rec = (baseline_symbols or {}).get(ikey) if isinstance(baseline_symbols, dict) else None
-    if isinstance(base_rec, dict):
+    if eff_lb == VOLPACE_LOOKBACK_DAYS and isinstance(base_rec, dict):
         dctx = base_rec.get("daily_ctx") or {}
         cand = dctx.get(target_sess) or dctx.get("__LATEST__")
         if (
@@ -10066,16 +10068,16 @@ def _fetch_volpace_stock_data(
                 "prev_close": float(cand["prev_close"]),
                 "v20": float(cand["v20"]),
                 "adr20_pct": float(cand["adr20_pct"]),
-                "sessions_used": int(cand.get("v20_sessions") or VOLPACE_LOOKBACK_DAYS),
+                "sessions_used": int(cand.get("v20_sessions") or eff_lb),
             }
 
     if prior_stats is None:
-        from_daily = target_d - timedelta(days=55)
+        from_daily = target_d - timedelta(days=max(55, eff_lb * 3))
         to_daily = target_d - timedelta(days=1)
         bdaily = fetch_upstox_candles(
             ikey, "day", from_daily, to_daily, include_intraday=False, allow_public=True,
         )
-        prior_stats = compute_volpace_prior_stats(bdaily, target_sess, lookback_days=VOLPACE_LOOKBACK_DAYS)
+        prior_stats = compute_volpace_prior_stats(bdaily, target_sess, lookback_days=eff_lb)
 
     if not prior_stats:
         return None
@@ -10095,17 +10097,134 @@ def _fetch_volpace_stock_data(
     return sym, bars_1m, prior_stats, target
 
 
-def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None):
+def _volpace_param_defaults():
+    return {
+        "max_abs_gap_pct": VOLPACE_MAX_ABS_GAP_PCT,
+        "min_range_fuel_pct": VOLPACE_MIN_RANGE_FUEL_PCT,
+        "lookback_days": VOLPACE_LOOKBACK_DAYS,
+        "cutoff_time": VOLPACE_START_TIME,
+        "c35_time": "09:35",
+    }
+
+
+def _resolve_volpace_params(args):
+    p_gap = float(getattr(args, "volpace_max_gap", VOLPACE_MAX_ABS_GAP_PCT) if getattr(args, "volpace_max_gap", None) is not None else VOLPACE_MAX_ABS_GAP_PCT)
+    p_fuel = float(getattr(args, "volpace_min_fuel", VOLPACE_MIN_RANGE_FUEL_PCT) if getattr(args, "volpace_min_fuel", None) is not None else VOLPACE_MIN_RANGE_FUEL_PCT)
+    p_lb = max(1, int(getattr(args, "volpace_lookback", VOLPACE_LOOKBACK_DAYS) or VOLPACE_LOOKBACK_DAYS))
+    raw_t = str(getattr(args, "time", "") or "").strip() or VOLPACE_START_TIME
+    t_norm = re.sub(r"[^0-9:]", ":", raw_t)
+    t_parts = [p for p in t_norm.split(":") if p]
+    hh = int(t_parts[0])
+    mm = int(t_parts[1]) if len(t_parts) > 1 else 0
+    cutoff_min = max(SESSION_OPEN_MIN + 1, min(SESSION_CLOSE_MIN, hh * 60 + mm))
+    cutoff_str = f"{cutoff_min // 60:02d}:{cutoff_min % 60:02d}"
+
+    raw_c35 = str(getattr(args, "volpace_c35_time", "") or "").strip() or "09:35"
+    c35_norm = re.sub(r"[^0-9:]", ":", raw_c35)
+    c35_parts = [p for p in c35_norm.split(":") if p]
+    c35_hh = int(c35_parts[0])
+    c35_mm = int(c35_parts[1]) if len(c35_parts) > 1 else 0
+    c35_min = max(SESSION_OPEN_MIN + 1, min(cutoff_min, c35_hh * 60 + c35_mm))
+    c35_str = f"{c35_min // 60:02d}:{c35_min % 60:02d}"
+    return {
+        "max_abs_gap_pct": p_gap,
+        "min_range_fuel_pct": p_fuel,
+        "lookback_days": p_lb,
+        "cutoff_min": cutoff_min,
+        "cutoff_bar_min": max(SESSION_OPEN_MIN, cutoff_min - 1),
+        "cutoff_time": cutoff_str,
+        "c35_min": c35_min,
+        "c35_bar_min": max(SESSION_OPEN_MIN, c35_min - 1),
+        "c35_time": c35_str,
+    }
+
+
+def _normalize_volpace_date_str(raw_date: str) -> str:
+    s = re.sub(r"[./]", "-", str(raw_date or "").strip())
+    return s
+
+
+def _prompt_volpace_parameters_if_requested(args):
+    """
+    Prompt interactively for Date, Time, and VolPace+Range Fuel parameters when
+    USE_VOLPACE_RANGE_FUEL_ONLY is active and either --interactive/--prompt was passed
+    or running directly in an interactive terminal with no CLI args.
+    Pressing Enter keeps the default shown in brackets.
+    """
+    want_prompt = bool(getattr(args, "interactive", False))
+    if (not want_prompt) and (not bool(getattr(args, "no_prompt", False))):
+        if len(sys.argv) == 1 and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+            want_prompt = True
+    if not want_prompt:
+        return args
+
+    print("\n" + "=" * 78)
+    print("VOLPACE + RANGE FUEL PARAMETERS (Press Enter to keep [default])")
+    print("=" * 78)
+    try:
+        mode_in = input("  Execution mode - [s] Scan single date/live or [b] Backtest multi-day [s]: ").strip().lower()
+    except EOFError:
+        return args
+    if mode_in.startswith("b"):
+        args.backtest = True
+        try:
+            d_days = input(f"  Backtest lookback trading/calendar days [{getattr(args, 'days', 10)}]: ").strip()
+            if d_days:
+                args.days = max(1, int(d_days))
+            d_to = input("  Backtest end date YYYY-MM-DD [Today IST]: ").strip()
+            if d_to:
+                args.to_date = _normalize_volpace_date_str(d_to)
+        except Exception:
+            pass
+    else:
+        try:
+            d_in = input(f"  Date to run YYYY-MM-DD [{getattr(args, 'date', '') or 'Today IST'}]: ").strip()
+            if d_in:
+                args.date = _normalize_volpace_date_str(d_in)
+            t_in = input(f"  Run / Cutoff time HH:MM IST [{getattr(args, 'time', '') or VOLPACE_START_TIME}]: ").strip()
+            if t_in:
+                args.time = t_in
+            if not getattr(args, "date", ""):
+                w_in = input("  If live before cutoff time, wait until cutoff? (y/n) [y]: ").strip().lower()
+                if w_in.startswith("n"):
+                    args.allow_before_10 = True
+                else:
+                    args.wait_for_time = True
+        except EOFError:
+            return args
+
+    try:
+        c35_in = input(f"  Early green-check time HH:MM IST [{getattr(args, 'volpace_c35_time', '09:35')}]: ").strip()
+        if c35_in:
+            args.volpace_c35_time = c35_in
+        gap_in = input(f"  Gate 1 Max |Gap%| [{getattr(args, 'volpace_max_gap', VOLPACE_MAX_ABS_GAP_PCT)}]: ").strip()
+        if gap_in:
+            args.volpace_max_gap = float(gap_in)
+        fuel_in = input(f"  Gate 2 Min Range Fuel % left [{getattr(args, 'volpace_min_fuel', VOLPACE_MIN_RANGE_FUEL_PCT)}]: ").strip()
+        if fuel_in:
+            args.volpace_min_fuel = float(fuel_in)
+        lb_in = input(f"  V20 / ADR20 lookback days [{getattr(args, 'volpace_lookback', VOLPACE_LOOKBACK_DAYS)}]: ").strip()
+        if lb_in:
+            args.volpace_lookback = max(1, int(lb_in))
+    except (EOFError, ValueError):
+        pass
+    print("=" * 78 + "\n", flush=True)
+    return args
+
+
+def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None, params=None):
+    vp = dict(_volpace_param_defaults(), **(params or {}))
     sep = "=" * 96
     print(f"\n{sep}")
-    print(f"VOLPACE + RANGE FUEL (09:38 AM IST EXCLUSIVE) | {snap_label}")
+    print(f"VOLPACE + RANGE FUEL ({vp['cutoff_time']} IST EXCLUSIVE) | {snap_label}")
     print(
         f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)} | "
-        f"Gates: |Gap|<={VOLPACE_MAX_ABS_GAP_PCT:.2f}%, C35>O0 & C38>O0, Fuel>{VOLPACE_MIN_RANGE_FUEL_PCT:.0f}% | Sort: VolPace% DESC"
+        f"Gates: |Gap|<={vp['max_abs_gap_pct']:.2f}%, C@{vp['c35_time']}>O0 & C@{vp['cutoff_time']}>O0, "
+        f"Fuel>{vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC"
     )
     print(sep)
     if not ranked:
-        print("  STAND ASIDE — 0 stocks passed both VolPace+Momentum (Gate 1) & Unspent Range Fuel (Gate 2) at 09:38.")
+        print(f"  STAND ASIDE — 0 stocks passed both VolPace+Momentum (Gate 1) & Unspent Range Fuel (Gate 2) at {vp['cutoff_time']}.")
         if all_rows:
             near = sorted(
                 [r for r in all_rows if r.get("gate1_ok")],
@@ -10123,22 +10242,22 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
 
     top1 = ranked[0]
     live_tag = (
-        f" | LTP {top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since 09:38 @ {top1['ltp_time']})"
+        f" | LTP {top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {vp['cutoff_time']} @ {top1['ltp_time']})"
         if top1.get("_has_post_bars")
         else ""
     )
     print(
         f"  >>> #1 PRIMARY TRADE PICK: {top1['symbol']} [{top1['sector']}] | "
         f"VolPace {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | "
-        f"Entry @09:38 {top1['entry_px']:.2f} | Gap {top1['gap_pct']:+.2f}% | "
-        f"Mv35 {top1['mv35_pct']:+.2f}% -> Mv38 {top1['mv38_pct']:+.2f}%{live_tag}"
+        f"Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | Gap {top1['gap_pct']:+.2f}% | "
+        f"Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%{live_tag}"
     )
     print("-" * 96)
     has_post = any(r.get("_has_post_bars") for r in ranked)
     if has_post:
         print(
             f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>8} {'FUEL%':>7} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@38':>7} {'ENT@38':>9} {'LTP':>9} {'POST38':>8}"
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>8}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
@@ -10151,7 +10270,7 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     else:
         print(
             f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>8} {'FUEL%':>7} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@38':>7} {'ENT@38':>9} {'OPEN':>9} {'ADR20%':>7}"
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'OPEN':>9} {'ADR%':>7}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
@@ -10164,7 +10283,8 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     print(sep + "\n")
 
 
-def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None) -> str:
+def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None) -> str:
+    vp = dict(_volpace_param_defaults(), **(params or {}))
     has_post = any(r.get("_has_post_bars") for r in (ranked or []))
     if ranked:
         top1 = ranked[0]
@@ -10172,7 +10292,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
         top_sec = html_lib.escape(top1["sector"])
         post_chip = (
             f"<span class='chip'><b>Live LTP ({html_lib.escape(top1['ltp_time'])})</b>: "
-            f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since 09:38)</span>"
+            f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {html_lib.escape(vp['cutoff_time'])})</span>"
             if top1.get("_has_post_bars")
             else ""
         )
@@ -10183,20 +10303,20 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
           <div class="chips">
             <span class="chip accent"><b>VolPace</b>: {top1['vol_pace_pct']:.1f}%</span>
             <span class="chip good"><b>Range Fuel Left</b>: {top1['range_fuel_pct']:.1f}%</span>
-            <span class="chip"><b>Entry @09:38</b>: Rs.{top1['entry_px']:.2f}</span>
+            <span class="chip"><b>Entry @{html_lib.escape(vp['cutoff_time'])}</b>: Rs.{top1['entry_px']:.2f}</span>
             <span class="chip"><b>Gap</b>: {top1['gap_pct']:+.2f}%</span>
-            <span class="chip"><b>Mv @09:35</b>: {top1['mv35_pct']:+.2f}%</span>
-            <span class="chip"><b>Mv @09:38</b>: {top1['mv38_pct']:+.2f}%</span>
-            <span class="chip"><b>ADR20</b>: {top1['adr20_pct']:.2f}%</span>
+            <span class="chip"><b>Mv @{html_lib.escape(vp['c35_time'])}</b>: {top1['mv35_pct']:+.2f}%</span>
+            <span class="chip"><b>Mv @{html_lib.escape(vp['cutoff_time'])}</b>: {top1['mv38_pct']:+.2f}%</span>
+            <span class="chip"><b>ADR{vp['lookback_days']}</b>: {top1['adr20_pct']:.2f}%</span>
             {post_chip}
           </div>
         </div>"""
     else:
-        hero_html = """
+        hero_html = f"""
         <div class="hero-card stand-aside">
-          <div class="hero-tag">NO QUALIFYING STOCKS AT 09:38 IST</div>
+          <div class="hero-tag">NO QUALIFYING STOCKS AT {html_lib.escape(vp['cutoff_time'])} IST</div>
           <div class="hero-title">STAND ASIDE TODAY (0 Qualifiers)</div>
-          <div class="sub">No NSE F&O stock simultaneously satisfied Flat Open + Green Momentum (Gate 1) and Positive Range Fuel Remaining (Gate 2).</div>
+          <div class="sub">No NSE F&amp;O stock simultaneously satisfied Flat Open + Green Momentum (Gate 1) and Positive Range Fuel Remaining (Gate 2).</div>
         </div>"""
 
     rows_html = []
@@ -10222,27 +10342,27 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
             f"</tr>"
         )
 
-    extra_cols = "<th>LTP</th><th>Post-09:38</th>" if has_post else "<th>Open</th><th>ADR20%</th>"
+    extra_cols = f"<th>LTP</th><th>Post-{html_lib.escape(vp['cutoff_time'])}</th>" if has_post else f"<th>Open</th><th>ADR{vp['lookback_days']}%</th>"
     table_html = (
         f"""
         <table>
           <thead>
             <tr>
               <th>#</th><th>Symbol</th><th>Sector</th><th>VolPace%</th><th>Fuel Left</th>
-              <th>Gap%</th><th>Mv@09:35</th><th>Mv@09:38</th><th>Entry@09:38</th>{extra_cols}
+              <th>Gap%</th><th>Mv@{html_lib.escape(vp['c35_time'])}</th><th>Mv@{html_lib.escape(vp['cutoff_time'])}</th><th>Entry@{html_lib.escape(vp['cutoff_time'])}</th>{extra_cols}
             </tr>
           </thead>
           <tbody>{"".join(rows_html)}</tbody>
         </table>"""
         if rows_html
-        else "<p class='empty'>0 qualifiers matched at 09:38 IST.</p>"
+        else f"<p class='empty'>0 qualifiers matched at {html_lib.escape(vp['cutoff_time'])} IST.</p>"
     )
 
     bt_html = ""
     if isinstance(backtest_summary, dict) and backtest_summary.get("text"):
         bt_html = f"""
         <div class="bt-box">
-          <div class="bt-title">09:38 VolPace + Range Fuel Backtest Summary</div>
+          <div class="bt-title">VolPace + Range Fuel Backtest Summary</div>
           <pre>{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
@@ -10251,7 +10371,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VolPace + Range Fuel 09:38 | {html_lib.escape(snap_label)}</title>
+<title>VolPace + Range Fuel {html_lib.escape(vp['cutoff_time'])} | {html_lib.escape(snap_label)}</title>
 <style>
   body {{ margin:0; padding:18px; background:#0b1220; color:#e5e7eb; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
   .wrap {{ max-width:1040px; margin:0 auto; }}
@@ -10284,21 +10404,22 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
 <body>
   <div class="wrap">
     <div class="header">
-      <h1>VolPace + Range Fuel · 09:38 AM Exclusive F&O Scanner</h1>
-      <div class="meta">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)} | Mode: EXCLUSIVE (all other strategies disabled)</div>
+      <h1>VolPace + Range Fuel · {html_lib.escape(vp['cutoff_time'])} IST Exclusive F&amp;O Scanner</h1>
+      <div class="meta">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&amp;O Stocks | Qualifiers: {len(ranked)} | Mode: EXCLUSIVE (all other strategies disabled)</div>
     </div>
     {hero_html}
     {table_html}
     {bt_html}
     <div class="rules">
-      Rules: Strictly causal 09:15-09:38 window (bars &lt; 09:38). Gate 1: |Gap%| &lt;= {VOLPACE_MAX_ABS_GAP_PCT:.2f}%, Close@09:35 &gt; Open &amp; Close@09:38 &gt; Open. Gate 2: RangeFuelLeft% &gt; {VOLPACE_MIN_RANGE_FUEL_PCT:.0f}% vs 20-day ADR. Ranked descending by VolPace% (MorningVol / 20-day Avg Daily Vol).
+      Rules: Strictly causal 09:15-{html_lib.escape(vp['cutoff_time'])} window (bars &lt; {html_lib.escape(vp['cutoff_time'])}). Gate 1: |Gap%| &lt;= {vp['max_abs_gap_pct']:.2f}%, Close@{html_lib.escape(vp['c35_time'])} &gt; Open &amp; Close@{html_lib.escape(vp['cutoff_time'])} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {vp['lookback_days']}-day ADR. Ranked descending by VolPace% (MorningVol / {vp['lookback_days']}-day Avg Daily Vol).
     </div>
   </div>
 </body>
 </html>"""
 
 
-def send_volpace_telegram(ranked, total_scanned: int, snap_label: str) -> bool:
+def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=None) -> bool:
+    vp = dict(_volpace_param_defaults(), **(params or {}))
     bot_tok = (os.environ.get(ENV_TELEGRAM_TOKEN) or "").strip()
     chat_id = (os.environ.get(ENV_TELEGRAM_CHAT_ID) or "").strip()
     if not (bot_tok and chat_id):
@@ -10307,13 +10428,13 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str) -> bool:
     if ranked:
         top1 = ranked[0]
         lines = [
-            f"09:38 VolPace + Range Fuel [{snap_label}]",
+            f"{vp['cutoff_time']} VolPace + Range Fuel [{snap_label}]",
             f"Scanned {total_scanned} NSE F&O | Qualified: {len(ranked)}",
             "",
             f"#1 PICK: {top1['symbol']} ({top1['sector']})",
             f"VolPace: {top1['vol_pace_pct']:.1f}% | Fuel Left: {top1['range_fuel_pct']:.1f}%",
-            f"Entry @09:38: {top1['entry_px']:.2f} | Gap: {top1['gap_pct']:+.2f}%",
-            f"Mv@35: {top1['mv35_pct']:+.2f}% -> Mv@38: {top1['mv38_pct']:+.2f}%",
+            f"Entry @{vp['cutoff_time']}: {top1['entry_px']:.2f} | Gap: {top1['gap_pct']:+.2f}%",
+            f"Mv@{vp['c35_time']}: {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']}: {top1['mv38_pct']:+.2f}%",
         ]
         if len(ranked) > 1:
             lines.append("")
@@ -10324,7 +10445,7 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str) -> bool:
                 )
     else:
         lines = [
-            f"09:38 VolPace + Range Fuel [{snap_label}]",
+            f"{vp['cutoff_time']} VolPace + Range Fuel [{snap_label}]",
             f"Scanned {total_scanned} NSE F&O | Qualified: 0 — STAND ASIDE TODAY",
         ]
 
@@ -10343,7 +10464,8 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str) -> bool:
     return False
 
 
-def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True) -> bool:
+def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None) -> bool:
+    vp = dict(_volpace_param_defaults(), **(params or {}))
     if (not always_send) and (not ranked):
         print("[VolPace Email] Skipped: 0 qualifiers.", flush=True)
         return False
@@ -10359,34 +10481,34 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
     if ranked:
         top1 = ranked[0]
         subj = (
-            f"[09:38 VolPace+Fuel] #1 {top1['symbol']} "
+            f"[{vp['cutoff_time']} VolPace+Fuel] #1 {top1['symbol']} "
             f"(VP {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | Ent {top1['entry_px']:.2f}) "
             f"| {len(ranked)} Qualifiers [{snap_label}]"
         )
     else:
-        subj = f"[09:38 VolPace+Fuel] 0 Qualifiers — Stand Aside [{snap_label}]"
+        subj = f"[{vp['cutoff_time']} VolPace+Fuel] 0 Qualifiers — Stand Aside [{snap_label}]"
 
     lines = [
-        f"09:38 AM VolPace + Range Fuel Exclusive Scanner | {snap_label}",
+        f"{vp['cutoff_time']} IST VolPace + Range Fuel Exclusive Scanner | {snap_label}",
         f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)}",
-        f"Rules: |Gap| <= {VOLPACE_MAX_ABS_GAP_PCT:.2f}%, Close@09:35 > Open & Close@09:38 > Open, RangeFuelLeft% > {VOLPACE_MIN_RANGE_FUEL_PCT:.0f}%",
+        f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d)",
         "",
     ]
     if ranked:
         top1 = ranked[0]
         lines.append(
             f"#1 PRIMARY PICK: {top1['symbol']} [{top1['sector']}] | VolPace {top1['vol_pace_pct']:.1f}% | "
-            f"Fuel {top1['range_fuel_pct']:.1f}% | Entry @09:38 {top1['entry_px']:.2f} | "
-            f"Gap {top1['gap_pct']:+.2f}% | Mv35 {top1['mv35_pct']:+.2f}% | Mv38 {top1['mv38_pct']:+.2f}%"
+            f"Fuel {top1['range_fuel_pct']:.1f}% | Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | "
+            f"Gap {top1['gap_pct']:+.2f}% | Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% | Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%"
         )
         lines.append("")
         for r in ranked[:15]:
             lines.append(
                 f"  #{r['rank']} {r['symbol']:<12} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
-                f"Gap {r['gap_pct']:+5.2f}% | Mv35 {r['mv35_pct']:+5.2f}% | Mv38 {r['mv38_pct']:+5.2f}% | Ent {r['entry_px']:.2f}"
+                f"Gap {r['gap_pct']:+5.2f}% | Mv35 {r['mv35_pct']:+5.2f}% | MvCut {r['mv38_pct']:+5.2f}% | Ent {r['entry_px']:.2f}"
             )
     else:
-        lines.append("STAND ASIDE TODAY — 0 qualifying stocks matched at 09:38 IST.")
+        lines.append(f"STAND ASIDE TODAY — 0 qualifying stocks matched at {vp['cutoff_time']} IST.")
 
     msg = EmailMessage()
     msg["Subject"] = subj
@@ -10423,15 +10545,15 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
 
 def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
     """
-    Exclusive 09:38 AM VolPace + Range Fuel F&O Stock runner:
-      1) Starts at 09:38:06 IST on live sessions (pre-warming daily V20/ADR20 while waiting before 09:38).
+    Exclusive VolPace + Range Fuel F&O Stock runner (parameterized by Date, Time, and Gate/Lookback inputs):
+      1) Starts at target run time (default 09:38:06 IST) on live sessions unless immediate/snapshot mode is requested.
       2) Guards against weekends & NSE holidays (0 NIFTY intraday bars after 09:22 IST).
-      3) Scans all active NSE F&O stocks (218) at exact 09:38 causal cutoff (09:15..09:37 completed 1m bars).
+      3) Scans all active NSE F&O stocks (218) at exact causal cutoff (e.g. 09:15..09:37 completed 1m bars).
       4) Prints console table, saves HTML report, and sends result via Email + Telegram (if configured).
       5) Exits cleanly without running ANY other System 7 logics.
     """
     now_ist = datetime.now(IST)
-    raw_date_arg = str(getattr(args, "date", "") or "").strip()
+    raw_date_arg = _normalize_volpace_date_str(getattr(args, "date", ""))
     target_d = datetime.strptime(raw_date_arg, "%Y-%m-%d").date() if raw_date_arg else now_ist.date()
     target_date_str = target_d.strftime("%Y-%m-%d")
     is_live_today = (target_d == now_ist.date())
@@ -10439,23 +10561,23 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
     cache_dir = str(getattr(args, "cache_dir", DEFAULT_CACHE_DIR) or DEFAULT_CACHE_DIR)
     use_cache = not bool(getattr(args, "no_cache", False))
     allow_early = bool(getattr(args, "allow_before_10", False))
+    wait_for_time = bool(getattr(args, "wait_for_time", False))
 
-    if raw_time_arg:
-        _t_norm = re.sub(r"[^0-9:]", ":", raw_time_arg)
-        _t_parts = [p for p in _t_norm.split(":") if p]
-        hh = int(_t_parts[0])
-        mm = int(_t_parts[1]) if len(_t_parts) > 1 else 0
-        eval_cutoff_bar_min = max(SESSION_OPEN_MIN, (hh * 60 + mm) - 1)
-        snap_label = f"{target_date_str} {hh:02d}:{mm:02d} IST"
-    else:
-        eval_cutoff_bar_min = VOLPACE_C38_MAX_BAR_MIN
-        snap_label = f"{target_date_str} 09:38 IST"
+    vp = _resolve_volpace_params(args)
+    eval_cutoff_bar_min = vp["cutoff_bar_min"]
+    c35_bar_min = vp["c35_bar_min"]
+    target_start_min = vp["cutoff_min"]
+    snap_label = f"{target_date_str} {vp['cutoff_time']} IST"
 
-    if is_live_today and (not raw_date_arg) and (not raw_time_arg) and (not allow_early) and now_ist.weekday() >= 5:
-        print(f"[VolPace 09:38] Weekend ({target_date_str}). Exiting cleanly.", flush=True)
+    should_wait_live = is_live_today and (not allow_early) and (
+        wait_for_time or ((not raw_date_arg) and (not raw_time_arg))
+    )
+
+    if is_live_today and (not raw_date_arg) and (not allow_early) and now_ist.weekday() >= 5:
+        print(f"[VolPace {vp['cutoff_time']}] Weekend ({target_date_str}). Exiting cleanly.", flush=True)
         return [], []
 
-    # Pre-load / warm daily baseline if token + cache are available (no-op if no token; falls back cleanly to public daily bars)
+    # Pre-load / warm daily baseline if token + cache are available (falls back cleanly to public daily bars)
     baseline = preloaded_baseline
     if baseline is None and use_cache and is_live_today:
         prune_stale_cache_files(cache_dir, target_date_str)
@@ -10466,13 +10588,13 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 cache_dir=cache_dir, save_to_disk=(args.max_stocks == 0),
             )
 
-    # Wait until 09:38:06 IST when invoked before 09:38 during a live weekday session
-    if is_live_today and (not raw_date_arg) and (not raw_time_arg) and (not allow_early):
+    # Wait until target run time (default 09:38:06 IST) when invoked early during a live weekday session
+    if should_wait_live:
         holiday_zero_checks = 0
         while True:
             now_ist = datetime.now(IST)
             cur_sec_day = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
-            target_sec_day = VOLPACE_START_MIN * 60 + VOLPACE_START_BUFFER_SEC
+            target_sec_day = target_start_min * 60 + VOLPACE_START_BUFFER_SEC
             if cur_sec_day >= target_sec_day:
                 break
             cur_min = now_ist.hour * 60 + now_ist.minute
@@ -10484,7 +10606,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                     holiday_zero_checks += 1
                     if holiday_zero_checks >= 2:
                         print(
-                            f"[VolPace 09:38] NSE market holiday detected on {target_date_str} "
+                            f"[VolPace {vp['cutoff_time']}] NSE market holiday detected on {target_date_str} "
                             f"(0 NIFTY intraday candles after 09:22 IST). Exiting cleanly.",
                             flush=True,
                         )
@@ -10493,12 +10615,12 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                     holiday_zero_checks = 0
             rem = target_sec_day - cur_sec_day
             print(
-                f"[VolPace 09:38] Waiting for {VOLPACE_START_TIME}:0{VOLPACE_START_BUFFER_SEC} IST ({rem}s remaining)...",
+                f"[VolPace {vp['cutoff_time']}] Waiting for {vp['cutoff_time']}:0{VOLPACE_START_BUFFER_SEC} IST ({rem}s remaining)...",
                 flush=True,
             )
             time.sleep(min(rem, 30))
 
-        # Final holiday guard once past 09:38:06 IST
+        # Final holiday guard once past cutoff
         nifty_chk = fetch_upstox_intraday_candles(
             FNO_INDEX_NAMES["NIFTY"], "1minute", target_d=target_d, allow_public=True,
         )
@@ -10509,11 +10631,11 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
             )
         if not nifty_chk:
             print(
-                f"[VolPace 09:38] Market closed / holiday on {target_date_str} (0 NIFTY intraday candles). Exiting cleanly.",
+                f"[VolPace {vp['cutoff_time']}] Market closed / holiday on {target_date_str} (0 NIFTY intraday candles). Exiting cleanly.",
                 flush=True,
             )
             return [], []
-        snap_label = f"{target_date_str} 09:38 IST (live {datetime.now(IST):%H:%M:%S})"
+        snap_label = f"{target_date_str} {vp['cutoff_time']} IST (live {datetime.now(IST):%H:%M:%S})"
 
     if isinstance(baseline, dict) and isinstance(baseline.get("universe"), dict):
         univ = baseline["universe"]
@@ -10527,23 +10649,27 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
     baseline_symbols = (baseline.get("symbols") if isinstance(baseline, dict) else None) or {}
     t0 = time.time()
     print(
-        f"[VolPace 09:38] Fetching 20d prior daily baseline + today 1m bars for {len(targets)} NSE F&O stocks ({snap_label})...",
+        f"[VolPace {vp['cutoff_time']}] Params: Date={target_date_str} Time={vp['cutoff_time']} C35={vp['c35_time']} "
+        f"MaxGap={vp['max_abs_gap_pct']:.2f}% MinFuel={vp['min_range_fuel_pct']:.1f}% Lookback={vp['lookback_days']}d",
+        flush=True,
+    )
+    print(
+        f"[VolPace {vp['cutoff_time']}] Fetching {vp['lookback_days']}d prior daily + 1m bars for {len(targets)} NSE F&O stocks ({snap_label})...",
         flush=True,
     )
 
     fetch_cutoff_dt = None
     if raw_time_arg:
-        _t_norm = re.sub(r"[^0-9:]", ":", raw_time_arg)
-        _t_parts = [p for p in _t_norm.split(":") if p]
-        hh = int(_t_parts[0])
-        mm = int(_t_parts[1]) if len(_t_parts) > 1 else 0
-        fetch_cutoff_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm)
+        fetch_cutoff_dt = datetime(
+            target_d.year, target_d.month, target_d.day,
+            target_start_min // 60, target_start_min % 60,
+        )
 
     all_rows = []
     workers = max(4, min(int(getattr(args, "workers", DEFAULT_WORKERS) or VOLPACE_CANDLE_FETCH_WORKERS), 20, max(1, len(targets))))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [
-            ex.submit(_fetch_volpace_stock_data, t, target_d, baseline_symbols, fetch_cutoff_dt)
+            ex.submit(_fetch_volpace_stock_data, t, target_d, baseline_symbols, fetch_cutoff_dt, vp["lookback_days"])
             for t in targets
         ]
         for fut in concurrent.futures.as_completed(futs):
@@ -10559,7 +10685,9 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                     pstats,
                     target_meta=tmeta,
                     cutoff_bar_min=eval_cutoff_bar_min,
-                    c35_bar_min=min(eval_cutoff_bar_min, VOLPACE_C35_MAX_BAR_MIN),
+                    c35_bar_min=c35_bar_min,
+                    max_abs_gap_pct=vp["max_abs_gap_pct"],
+                    min_range_fuel_pct=vp["min_range_fuel_pct"],
                 )
                 if ev:
                     all_rows.append(ev)
@@ -10568,53 +10696,60 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
 
     ranked, all_rows = rank_volpace_range_fuel_candidates(all_rows)
     print(
-        f"[VolPace 09:38] Evaluated {len(all_rows)}/{len(targets)} F&O stocks in {time.time() - t0:.1f}s -> {len(ranked)} qualifier(s).",
+        f"[VolPace {vp['cutoff_time']}] Evaluated {len(all_rows)}/{len(targets)} F&O stocks in {time.time() - t0:.1f}s -> {len(ranked)} qualifier(s).",
         flush=True,
     )
-    print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows)
+    print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp)
 
-    html_doc = build_volpace_range_fuel_html(ranked, len(all_rows), snap_label)
+    html_doc = build_volpace_range_fuel_html(ranked, len(all_rows), snap_label, params=vp)
     if getattr(args, "save_html", True):
         out_path = getattr(args, "html_out", "") or "System7_v3_VolPace_RangeFuel.html"
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(html_doc)
-        print(f"[VolPace 09:38] HTML report saved -> {out_path}", flush=True)
+        print(f"[VolPace {vp['cutoff_time']}] HTML report saved -> {out_path}", flush=True)
 
     if getattr(args, "send_email", True):
         dedup_emails = bool(getattr(args, "dedup_emails", False))
-        always_send = True if (getattr(args, "email_always_send", False) or USE_VOLPACE_RANGE_FUEL_ONLY) else False
-        sig = {f"VOLPACE0938|{target_date_str}|{ranked[0]['symbol']}" if ranked else f"VOLPACE0938|{target_date_str}|NONE"}
+        always_send = bool(getattr(args, "email_always_send", False) or USE_VOLPACE_RANGE_FUEL_ONLY)
+        sig = {
+            f"VOLPACE|{vp['cutoff_time']}|{target_date_str}|{ranked[0]['symbol']}"
+            if ranked
+            else f"VOLPACE|{vp['cutoff_time']}|{target_date_str}|NONE"
+        }
         should_send = True
         if dedup_emails and (not getattr(args, "email_always_send", False)) and use_cache and is_live_today:
             seen_sigs = load_alerted_signals(cache_dir, target_date_str)
             if sig.issubset(seen_sigs):
                 should_send = False
-                print("[VolPace Email | Dedup] Already sent today's 09:38 alert.", flush=True)
+                print(f"[VolPace Email | Dedup] Already sent today's {vp['cutoff_time']} alert.", flush=True)
         if should_send:
-            sent_email = send_volpace_email(ranked, len(all_rows), snap_label, html_doc, always_send=always_send)
-            sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label)
+            sent_email = send_volpace_email(ranked, len(all_rows), snap_label, html_doc, always_send=always_send, params=vp)
+            sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
             if (sent_email or sent_tg) and use_cache and is_live_today:
                 merged = (load_alerted_signals(cache_dir, target_date_str) | sig)
                 save_alerted_signals(cache_dir, target_date_str, merged)
         else:
-            send_volpace_telegram(ranked, len(all_rows), snap_label)
+            send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
 
     return ranked, all_rows
 
 
 def run_volpace_range_fuel_backtest(args):
     """
-    Causal multi-day backtest exclusively for the 09:38 AM VolPace + Range Fuel strategy
-    across all NSE F&O stocks (Rank #1 pick per day, entry @09:38 close -> exit @15:15 close).
+    Causal multi-day backtest exclusively for the VolPace + Range Fuel strategy
+    across all NSE F&O stocks (Rank #1 pick per day, entry @cutoff close -> exit @15:15 close).
     """
+    vp = _resolve_volpace_params(args)
     now_d = datetime.now(IST).date()
-    to_d = datetime.strptime(args.to_date, "%Y-%m-%d").date() if getattr(args, "to_date", "") else now_d
+    end_ref = _normalize_volpace_date_str(getattr(args, "to_date", "") or getattr(args, "date", ""))
+    to_d = datetime.strptime(end_ref, "%Y-%m-%d").date() if end_ref else now_d
+    from_ref = _normalize_volpace_date_str(getattr(args, "from_date", ""))
     from_d = (
-        datetime.strptime(args.from_date, "%Y-%m-%d").date()
-        if getattr(args, "from_date", "")
+        datetime.strptime(from_ref, "%Y-%m-%d").date()
+        if from_ref
         else (to_d - timedelta(days=max(1, int(getattr(args, "days", 10) or 10))))
     )
-    daily_from = from_d - timedelta(days=55)
+    daily_from = from_d - timedelta(days=max(55, vp["lookback_days"] * 3))
 
     univ = load_nse_universe(ref_date=to_d)
     targets = list(univ.get("stocks") or [])
@@ -10622,7 +10757,8 @@ def run_volpace_range_fuel_backtest(args):
         targets = targets[:int(args.max_stocks)]
 
     print(
-        f"[VolPace 09:38 BT] Loading daily + 1m history for {len(targets)} NSE F&O stocks ({from_d}..{to_d})...",
+        f"[VolPace {vp['cutoff_time']} BT] Loading daily + 1m history for {len(targets)} NSE F&O stocks ({from_d}..{to_d}) "
+        f"[MaxGap={vp['max_abs_gap_pct']:.2f}% MinFuel={vp['min_range_fuel_pct']:.1f}% Lookback={vp['lookback_days']}d]...",
         flush=True,
     )
 
@@ -10656,16 +10792,21 @@ def run_volpace_range_fuel_backtest(args):
     for sess in sessions:
         day_rows = []
         for sym, (_, bd, b1m, tmeta) in bundles.items():
-            pstats = compute_volpace_prior_stats(bd, sess, lookback_days=VOLPACE_LOOKBACK_DAYS)
+            pstats = compute_volpace_prior_stats(bd, sess, lookback_days=vp["lookback_days"])
             if not pstats:
                 continue
-            ev = evaluate_volpace_range_fuel_stock(sym, b1m, sess, pstats, target_meta=tmeta)
+            ev = evaluate_volpace_range_fuel_stock(
+                sym, b1m, sess, pstats, target_meta=tmeta,
+                cutoff_bar_min=vp["cutoff_bar_min"],
+                c35_bar_min=vp["c35_bar_min"],
+                max_abs_gap_pct=vp["max_abs_gap_pct"],
+                min_range_fuel_pct=vp["min_range_fuel_pct"],
+            )
             if ev:
                 day_rows.append(ev)
         ranked, _ = rank_volpace_range_fuel_candidates(day_rows)
         if ranked:
-            pick = ranked[0]
-            trades.append(pick)
+            trades.append(ranked[0])
 
     wins = sum(1 for t in trades if float(t["eod_ret_pct"]) > 0.0)
     rets = [float(t["eod_ret_pct"]) for t in trades]
@@ -10686,7 +10827,7 @@ def run_volpace_range_fuel_backtest(args):
             max_dd = eq - pk
 
     lines = [
-        f"VolPace + Range Fuel 09:38 Backtest ({f_str}..{t_str})",
+        f"VolPace + Range Fuel {vp['cutoff_time']} Backtest ({f_str}..{t_str})",
         f"Sessions: {len(sessions)} | Active Days: {len(trades)} ({(len(trades)/len(sessions)*100 if sessions else 0):.1f}%)",
         f"Win Rate: {wr:.1f}% ({wins}/{len(trades)}) | Avg Trade: {avg_r:+.2f}% | Total Return: {tot_ret:+.2f}% | PF: {pf:.2f} | Max DD: {max_dd:.2f}%",
         "",
@@ -10704,12 +10845,13 @@ def run_volpace_range_fuel_backtest(args):
         len(bundles),
         f"BT {f_str}..{t_str}",
         backtest_summary={"text": bt_text},
+        params=vp,
     )
     if getattr(args, "save_html", True):
         out_path = getattr(args, "html_out", "") or "System7_v3_BT_VolPace_RangeFuel.html"
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(html_doc)
-        print(f"[VolPace 09:38 BT] HTML report saved -> {out_path}", flush=True)
+        print(f"[VolPace {vp['cutoff_time']} BT] HTML report saved -> {out_path}", flush=True)
     return trades
 
 
@@ -10778,8 +10920,26 @@ def main():
                    help="Enable lossless 1-call batch-quote Stage-1 prefilter on live scans (default: ON)")
     p.add_argument("--no-prefilter", dest="prefilter", action="store_false",
                    help="Disable Stage-1 batch-quote prefilter and fetch intraday 1m for every symbol")
-    p.add_argument("--date", default="", help="Point-in-time snapshot date YYYY-MM-DD (IST)")
-    p.add_argument("--time", default="", help="Point-in-time snapshot cutoff HH:MM (IST)")
+    p.add_argument("--date", "--run-date", dest="date", default="", help="Point-in-time snapshot/run date YYYY-MM-DD (IST)")
+    p.add_argument("--time", "--run-time", dest="time", default="", help="Run / snapshot cutoff time HH:MM (IST, e.g. 09:38)")
+    p.add_argument("--wait-for-time", action="store_true", default=False,
+                   help="Wait until --time (e.g. 09:38 IST) during live weekday sessions instead of evaluating immediately")
+    p.add_argument("--volpace-only", dest="volpace_only", action="store_true", default=None,
+                   help="Force USE_VOLPACE_RANGE_FUEL_ONLY=True (run only VolPace + Range Fuel)")
+    p.add_argument("--no-volpace-only", dest="volpace_only", action="store_false",
+                   help="Override USE_VOLPACE_RANGE_FUEL_ONLY=False (run legacy System 7 multi-strategy engine)")
+    p.add_argument("--volpace-max-gap", type=float, default=VOLPACE_MAX_ABS_GAP_PCT,
+                   help=f"VolPace Gate 1 max |Gap%%| (default: {VOLPACE_MAX_ABS_GAP_PCT})")
+    p.add_argument("--volpace-min-fuel", type=float, default=VOLPACE_MIN_RANGE_FUEL_PCT,
+                   help=f"VolPace Gate 2 min Range Fuel %% remaining (default: {VOLPACE_MIN_RANGE_FUEL_PCT})")
+    p.add_argument("--volpace-lookback", type=int, default=VOLPACE_LOOKBACK_DAYS,
+                   help=f"VolPace lookback days for V20 & ADR20 (default: {VOLPACE_LOOKBACK_DAYS})")
+    p.add_argument("--volpace-c35-time", default="09:35",
+                   help="VolPace Gate 1 early green-check time HH:MM IST (default: 09:35)")
+    p.add_argument("--interactive", "--prompt", dest="interactive", action="store_true", default=False,
+                   help="Prompt interactively for Date, Time, and VolPace + Range Fuel parameters")
+    p.add_argument("--no-prompt", dest="no_prompt", action="store_true", default=False,
+                   help="Disable interactive parameter prompts")
     p.add_argument("--backtest", action="store_true", help="Run multi-day Upstox historical backtest")
     p.add_argument("--compare-models", action="store_true", default=False,
                    help="Model C: Head-to-head benchmark of Classic vs Quant (A) vs Profile (B) vs System 7 v3 Hybrid")
@@ -10818,11 +10978,13 @@ def main():
         )
         return
 
-    if USE_VOLPACE_RANGE_FUEL_ONLY:
+    use_volpace_only = USE_VOLPACE_RANGE_FUEL_ONLY if args.volpace_only is None else bool(args.volpace_only)
+    if use_volpace_only:
         print(
-            "[System 7 v3] USE_VOLPACE_RANGE_FUEL_ONLY=True -> Running ONLY 09:38 AM VolPace + Range Fuel F&O Stock Logic (all other logics skipped).",
+            "[System 7 v3] USE_VOLPACE_RANGE_FUEL_ONLY=True -> Running ONLY VolPace + Range Fuel F&O Stock Logic (all other logics skipped).",
             flush=True,
         )
+        _prompt_volpace_parameters_if_requested(args)
         if args.backtest or args.compare_models:
             run_volpace_range_fuel_backtest(args)
         else:
